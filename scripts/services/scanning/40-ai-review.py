@@ -68,18 +68,37 @@ def get_token(dd_url, admin_password):
     return resp["token"]
 
 
-def fetch_all_active_findings(dd_url, token, product_meta):
-    """Returns findings joined with their product's criticality/role/zone."""
+def fetch_all_active_findings(dd_url, token, product_meta, severities):
+    """Returns findings joined with their product's criticality/role/zone.
+
+    Scoped to `severities` (default Critical,High) rather than every active
+    finding — measured on the real deployment that this local CPU-only
+    model runs at roughly 300s/finding (see docs/DEPLOYMENT.md's "Note on
+    the local LLM"), so reviewing all ~450 findings in one pass would take
+    upwards of 36 hours. Scoping to the severities that actually warrant
+    priority attention keeps a single run practical; Medium/Low/Info
+    findings can be reviewed with --severities if ever needed.
+
+    One query per severity value, not a single `severity__in=A,B` filter —
+    confirmed against the live API that DefectDojo's findings endpoint
+    doesn't recognize that filter name at all (silently ignored, returning
+    every finding regardless — 447 back for a filter that should have
+    matched 79), and repeating `severity=A&severity=B` doesn't union either,
+    the last value simply wins. Verified this fix actually narrows results
+    before trusting it.
+    """
     findings = []
     for product_name, meta in product_meta.items():
-        url = f"{dd_url}/api/v2/findings/?product_name={product_name}&active=true&limit=100"
-        while url:
-            page = dd_request(url, token)
-            for f in page["results"]:
-                f["_product_name"] = product_name
-                f["_product_meta"] = meta
-                findings.append(f)
-            url = page.get("next")
+        for severity in severities:
+            url = (f"{dd_url}/api/v2/findings/?product_name={product_name}&active=true"
+                   f"&severity={severity}&limit=100")
+            while url:
+                page = dd_request(url, token)
+                for f in page["results"]:
+                    f["_product_name"] = product_name
+                    f["_product_meta"] = meta
+                    findings.append(f)
+                url = page.get("next")
     return findings
 
 
@@ -133,7 +152,11 @@ def main():
                      help="review findings already tagged ai-review:*, not just new ones")
     ap.add_argument("--limit", type=int, default=0,
                      help="stop after reviewing N findings (0 = no limit) — useful for a first trial run")
+    ap.add_argument("--severities", default="Critical,High",
+                     help="comma-separated severities to review (default: Critical,High — "
+                          "see fetch_all_active_findings() for why this isn't 'all' by default)")
     args = ap.parse_args()
+    severities = [s.strip() for s in args.severities.split(",")]
 
     with open(args.admin_password_file) as f:
         admin_password = f.read().strip()
@@ -148,8 +171,9 @@ def main():
             name, criticality, role, zone = line.split(":")
             product_meta[name] = {"criticality": criticality, "role": role, "zone": zone}
 
-    findings = fetch_all_active_findings(args.dd_url, token, product_meta)
-    print(f"{len(findings)} active findings across {len(product_meta)} assets", file=sys.stderr)
+    findings = fetch_all_active_findings(args.dd_url, token, product_meta, severities)
+    print(f"{len(findings)} active {'/'.join(severities)} findings across {len(product_meta)} assets",
+          file=sys.stderr)
 
     risk_accepted_index = {}
     for f in findings:

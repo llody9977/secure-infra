@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Pluggable LLM provider for 40-ai-review.py. Provider-agnostic by design —
-swap review_finding()'s implementation for whichever LLM API you want to
-use (Anthropic, OpenAI, a local model, ...); the orchestrator only ever
-calls this one function and only relies on the return contract below.
+the orchestrator only ever calls review_finding() and only relies on the
+return contract below; which backend actually answers is chosen by the
+AI_REVIEW_PROVIDER environment variable.
 
-No credentials are wired up by default. Until ANTHROPIC_API_KEY (or your
-own provider's equivalent) is set, review_finding() raises RuntimeError —
-40-ai-review.py surfaces that clearly rather than silently no-op'ing or
-fabricating a review.
+Default provider is "ollama" — the local LLM deployed in mgmt
+(scripts/services/llm/), so no external API calls or per-token cost.
+"anthropic" is also available (requires ANTHROPIC_API_KEY) if you'd rather
+use a hosted model for higher-stakes review.
 
 Return contract (all keys required):
     {
@@ -27,6 +27,9 @@ import urllib.request
 ANTHROPIC_MODEL = "claude-sonnet-4-5"
 ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
 
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:7b")
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
+
 REVIEW_SYSTEM_PROMPT = """You are a security analyst triaging vulnerability scan findings for a homelab/small-org CI-CD infrastructure. You will be given one finding at a time with full context: the CVE/secret detail, EPSS score, CISA KEV/ransomware status, a best-effort reachability signal, and the asset's business criticality/role/zone.
 
 Reachability caveat: "reachable" means the package was loaded into a running process's memory at scan time — a coarse proxy, not proof of exploitability. "not-reachable" does NOT mean safe; it can just mean the binary wasn't running as a continuous process at that moment (e.g. a SUID on-demand tool). Never treat not-reachable alone as grounds for dismissal.
@@ -37,20 +40,51 @@ Respond with EXACTLY one JSON object, no other text:
 Be conservative: "likely_false_positive" or "likely_duplicate_noise" at "high" confidence should be reserved for cases with a clear, articulable mechanical reason (e.g. this is a known vendored test fixture, this file path is inside another package's own example/test data, this exact finding is a byte-for-byte duplicate of one already triaged elsewhere) — not just "this CVE seems unlikely to matter." When genuinely unsure, use "needs_more_info" rather than guessing.
 """
 
+REQUIRED_KEYS = {"disposition", "confidence", "rationale"}
 
-def review_finding(context: dict) -> dict:
-    """Default provider: Anthropic's Messages API. Requires ANTHROPIC_API_KEY
-    in the environment. Replace this function's body entirely to use a
-    different provider — the orchestrator doesn't care how the answer was
-    produced, only that it matches the return contract documented above.
-    """
+
+def _validate(result: dict) -> dict:
+    if not REQUIRED_KEYS.issubset(result.keys()):
+        msg = f"provider returned malformed result, missing keys: {REQUIRED_KEYS - result.keys()}"
+        raise ValueError(msg)
+    return result
+
+
+def _review_finding_ollama(context: dict) -> dict:
+    body = json.dumps({
+        "model": OLLAMA_MODEL,
+        "messages": [
+            {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(context, indent=2)},
+        ],
+        "format": "json",
+        "stream": False,
+    }).encode()
+
+    req = urllib.request.Request(
+        f"{OLLAMA_URL}/api/chat", data=body,
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    # 900s, not a "generous-sounding" round number picked in the abstract —
+    # measured directly on this deployment: a real review prompt against
+    # qwen2.5:7b took ~310s even from a fully cooled start (see
+    # docs/DEPLOYMENT.md's "Note on the local LLM"). The original 120s
+    # timeout here caused every single review to fail with "timed out"
+    # once run for real, not just the quick smoke-test prompts used while
+    # building the orchestration.
+    with urllib.request.urlopen(req, timeout=900) as resp:
+        response = json.loads(resp.read())
+
+    text = response["message"]["content"].strip()
+    return _validate(json.loads(text))
+
+
+def _review_finding_anthropic(context: dict) -> dict:
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         msg = (
-            "No LLM provider configured: ANTHROPIC_API_KEY is not set. "
-            "Set it in the environment before running 40-ai-review.py, or "
-            "edit scripts/services/scanning/ai_review_provider.py's "
-            "review_finding() to call a different provider."
+            "AI_REVIEW_PROVIDER=anthropic but ANTHROPIC_API_KEY is not set. "
+            "Set it in the environment before running 40-ai-review.py."
         )
         raise RuntimeError(msg)
 
@@ -77,10 +111,19 @@ def review_finding(context: dict) -> dict:
         response = json.loads(resp.read())
 
     text = response["content"][0]["text"].strip()
-    result = json.loads(text)
+    return _validate(json.loads(text))
 
-    required_keys = {"disposition", "confidence", "rationale"}
-    if not required_keys.issubset(result.keys()):
-        msg = f"provider returned malformed result, missing keys: {required_keys - result.keys()}"
-        raise ValueError(msg)
-    return result
+
+def review_finding(context: dict) -> dict:
+    """Dispatches to whichever provider AI_REVIEW_PROVIDER names (default:
+    ollama, the local model). Swap in a different backend entirely by
+    adding a new _review_finding_<name> function and a branch here — the
+    orchestrator (40-ai-review.py) never needs to change.
+    """
+    provider = os.environ.get("AI_REVIEW_PROVIDER", "ollama")
+    if provider == "ollama":
+        return _review_finding_ollama(context)
+    if provider == "anthropic":
+        return _review_finding_anthropic(context)
+    msg = f"unknown AI_REVIEW_PROVIDER: {provider!r} (expected 'ollama' or 'anthropic')"
+    raise RuntimeError(msg)

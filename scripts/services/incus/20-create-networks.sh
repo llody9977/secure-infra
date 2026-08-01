@@ -87,5 +87,14 @@ incus network acl rule add "$mgmt_acl" ingress \
     action=allow protocol=tcp destination_port=8200 source="$all_cidrs" \
     description="Vault API from all zones"
 
+# Explicit allow: the local LLM's API (tcp/11434, Ollama's default), reachable
+# by every zone, into mgmt only — same shared-core-service pattern. The
+# scanning pipeline's AI-review step (scripts/services/scanning/) calls this
+# from the host, which already reaches mgmt the same way it reaches dns01.
+incus network acl rule remove "$mgmt_acl" ingress protocol=tcp destination_port=11434 --force 2>/dev/null || true
+incus network acl rule add "$mgmt_acl" ingress \
+    action=allow protocol=tcp destination_port=11434 source="$all_cidrs" \
+    description="Local LLM API from all zones"
+
 log "zones and default-deny ACLs in place"
 incus network list

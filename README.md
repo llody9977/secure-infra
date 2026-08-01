@@ -26,6 +26,7 @@ config/
   runner.env               # GitHub owner/repo + App ID/installation ID for the CI runner
   defectdojo.env           # DefectDojo version pin (git tag + verified commit)
   vault.env                # Vault version pin + Shamir key-shares/threshold + KV mount path
+  llm.env                  # Ollama version pin + model tag for the AI-review pipeline
   scanning.env             # Trivy version pin + which containers get scanned
 scripts/
   services/
@@ -45,15 +46,17 @@ scripts/
       10-install.sh         # stand up DefectDojo (docker-compose) in mgmt, the scan-results SSOT
     vault/
       10-install.sh         # stand up Vault in mgmt: init, unseal, enable KV v2 + AppRole auth
+    llm/
+      10-install.sh         # stand up Ollama in mgmt, pull the pinned model (CPU-only inference)
     scanning/
       10-install-trivy.sh          # install Trivy inside every scanned container
       20-scan-and-import.sh        # trivy fs scan each container, import results into DefectDojo
       30-enrich-findings.sh        # layer in EPSS/KEV/ransomware/reachability + asset criticality
       detect-reachable-packages.sh # pushed into each container by 30-*; best-effort reachability signal
       enrich_findings.py           # stdlib-only EPSS/KEV matching + DefectDojo API enrichment
-      40-ai-review.sh              # LLM-assisted triage of every active finding (suggest-only by default)
+      40-ai-review.sh              # LLM-assisted triage of Critical/High findings (suggest-only by default)
       40-ai-review.py              # orchestrator: fetch findings, review, tag + note, narrow auto-act rule
-      ai_review_provider.py        # pluggable LLM call — no provider wired up until ANTHROPIC_API_KEY is set
+      ai_review_provider.py        # pluggable LLM call — defaults to the local Ollama model
 docs/
   CONFIGURATION.md          # every configurable value, what it controls, how to retarget
   DEPLOYMENT.md             # how to run this against a host
@@ -66,7 +69,7 @@ crosses a zone boundary unless an explicit allow rule exists. Today's zones:
 
 | Zone | Purpose |
 |---|---|
-| `mgmt` | Shared core services — DNS, DefectDojo (scan/vulnerability oversight), Vault (secrets), and later CA, IdP, IGA |
+| `mgmt` | Shared core services — DNS, DefectDojo (scan/vulnerability oversight), Vault (secrets), a local LLM (AI-assisted triage), and later CA, IdP, IGA |
 | `cicd-quarantine` | Untrusted-artifact ingestion (external vendor image/package scanning, before it's allowed to reach the registry) |
 | `cicd-trusted` | The single Harbor registry (project `trusted`, immutable tags) and the ephemeral CI runner |
 | `app-internal` | Internal-only application tier (web/app/db) |
@@ -74,9 +77,9 @@ crosses a zone boundary unless an explicit allow rule exists. Today's zones:
 | `ingress` | The only zone with a foot on the physical LAN — one container, TCP-passthrough only, no other zone is ever directly reachable from outside the host |
 
 Cross-zone rules that exist so far: every zone can reach `mgmt` on port 53
-(DNS), port 8443 (DefectDojo's scan-import API), and port 8200 (Vault's
-API), and `ingress` can reach `cicd-trusted` on port 443 (fronting the
-registry). Everything else stays
+(DNS), port 8443 (DefectDojo's scan-import API), port 8200 (Vault's API),
+and port 11434 (the local LLM's API), and `ingress` can reach
+`cicd-trusted` on port 443 (fronting the registry). Everything else stays
 deny-by-default until a real service needs a specific, narrow exception.
 
 ## Quick start

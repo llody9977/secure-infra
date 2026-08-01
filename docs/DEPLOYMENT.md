@@ -78,6 +78,12 @@ host, a VM, whatever `config/` currently points at (see
   from every zone. See "Note on Vault" below for the honest tradeoffs —
   what this actually buys you versus what it doesn't — and a real seal-
   detection bug found and fixed while building it.
+- A local LLM (`llm`, Ollama) in `mgmt`: CPU-only inference backing the
+  vulnerability-triage pipeline's AI review step, no external API calls or
+  per-token cost. Reachable internally on `mgmt:11434` from every zone and
+  exposed through `ingress` like every other service. See "Note on the
+  local LLM" below for real measured throughput on this hardware and why
+  the model ended up smaller than first planned.
 - Trivy filesystem scanning (`scripts/services/scanning/`) across every
   container this repo deploys (`dns01`, `registry`, `ingress`, `runner`,
   `defectdojo` itself). Trivy is installed inside each target container
@@ -136,10 +142,12 @@ sudo ./incus/10-install.sh
 #   scp ~/Downloads/<app-name>.*.private-key.pem <this-host>:secure-pipeline-runner-key.pem
 ./runner/10-install.sh
 
-./ingress/10-install.sh   # only if you want registry/defectdojo/vault reachable from the LAN
+./llm/10-install.sh       # pulls a multi-GB model on first run — takes a while
+./ingress/10-install.sh   # only if you want registry/defectdojo/vault/llm reachable from the LAN
 ./scanning/10-install-trivy.sh
 ./scanning/20-scan-and-import.sh
 ./scanning/30-enrich-findings.sh
+./scanning/40-ai-review.sh   # optional — reviews Critical/High findings with the local LLM
 ```
 
 All of these are idempotent — re-running them after editing `config/` picks
@@ -750,8 +758,8 @@ module as base `stream`) — there's no separate
 ## Note on AI-assisted finding triage
 
 `scripts/services/scanning/40-ai-review.sh` (+ `40-ai-review.py` +
-`ai_review_provider.py`) reviews every active finding with an LLM, using
-all the context already built up: CVE description, EPSS/KEV/ransomware
+`ai_review_provider.py`) reviews active findings with an LLM, using all
+the context already built up: CVE description, EPSS/KEV/ransomware
 status, the reachability tag, and the asset's criticality/role/zone. Run
 after `30-enrich-findings.sh`, since the review is only as good as that
 context.
@@ -761,8 +769,8 @@ default** — confirmed before building this: an LLM incorrectly dismissing
 a real vulnerability in a security tool is a worse failure mode than an
 LLM being merely slow or occasionally wrong when only *suggesting*. So:
 
-- **Every** active finding gets a written review — a DefectDojo Note with
-  the LLM's rationale, and a tag `ai-review:<disposition>:<confidence>`
+- **Every** reviewed finding gets a written review — a DefectDojo Note
+  with the LLM's rationale, and a tag `ai-review:<disposition>:<confidence>`
   (`confirmed_risk` / `likely_false_positive` / `needs_more_info` /
   `likely_duplicate_noise`, each `high`/`medium`/`low` confidence). This
   always happens; nothing is silently skipped.
@@ -775,38 +783,102 @@ LLM being merely slow or occasionally wrong when only *suggesting*. So:
   Acceptance workflow for what is mechanically the identical finding
   elsewhere. This isn't "the LLM is confident, so act" — it's "a human
   already decided this exact case once, don't make them decide it again
-  for an identical duplicate." Every other active finding — the large
+  for an identical duplicate." Every other reviewed finding — the large
   majority — stays exactly as it was: suggestion only, human decides.
 - Already-reviewed findings (tagged `ai-review:*`) are skipped on
   subsequent runs unless `--re-review` is passed, since EPSS/KEV context
   changes daily but a finding's actual content usually doesn't.
+- **Scoped to `Critical`/`High` severity by default** (`--severities`),
+  not every active finding — see "Note on the local LLM" below for the
+  real throughput measurement that made this necessary, not just a nice-
+  to-have. One query per severity value, not a single combined filter:
+  confirmed against the live API that DefectDojo's findings endpoint
+  doesn't recognize `severity__in` at all (silently ignored — returned
+  447 results for a filter that should have matched 79), and repeating
+  `severity=A&severity=B` doesn't union either, the last value simply
+  wins. Verified the fix actually narrows results (down to exactly
+  6 Critical + 73 High) before trusting it.
 
-**Provider-agnostic by design, no credentials wired up yet.**
-`ai_review_provider.py` defines one function, `review_finding(context) ->
-{disposition, confidence, rationale}` — the orchestrator only depends on
-that contract, not on which LLM answers it. The shipped reference
-implementation calls Anthropic's Messages API and requires
-`ANTHROPIC_API_KEY` in the environment; without it, `40-ai-review.sh` exits
-with a clear error rather than silently doing nothing. Swap the body of
-`review_finding()` entirely to point at a different provider (OpenAI, a
-local model, whatever) — nothing else in the pipeline needs to change.
+**Provider-agnostic by design.** `ai_review_provider.py` defines one
+function, `review_finding(context) -> {disposition, confidence,
+rationale}` — the orchestrator only depends on that contract, not on
+which LLM answers it. Default provider is `ollama` (the local model —
+see "Note on the local LLM"); `anthropic` (requires `ANTHROPIC_API_KEY`)
+is available via `AI_REVIEW_PROVIDER=anthropic` if a hosted model is ever
+preferred for higher-stakes review. Swap `review_finding()`'s body
+entirely for a different backend — nothing else in the pipeline needs to
+change.
 
 **Verified the orchestration itself (DefectDojo API calls, tagging, note-
-writing) works correctly with a stub provider before this was considered
-done** — real LLM review is untested pending an actual API key, but the
-plumbing around it (fetch active findings, build context, tag, write
-notes, apply the narrow auto-act rule) is. Caught and fixed one real bug
-doing this: the DefectDojo API client's token-fetch call was sending
-`Authorization: Token None` on the very request meant to *obtain* the
-token, which DefectDojo's API rejected with a 403 rather than the expected
-200 — fixed by only attaching the Authorization header when a token is
-actually available.
+writing) with a stub provider before wiring up a real one** — this caught
+one real bug on its own: the DefectDojo API client's token-fetch call was
+sending `Authorization: Token None` on the very request meant to *obtain*
+the token, which DefectDojo's API rejected with a 403 rather than the
+expected 200 — fixed by only attaching the Authorization header when a
+token is actually available.
 
 ```bash
-export ANTHROPIC_API_KEY=...   # or wire up a different provider first
-./scanning/40-ai-review.sh              # review every not-yet-reviewed active finding
-./scanning/40-ai-review.sh --limit 20   # try it on a small batch first
-./scanning/40-ai-review.sh --re-review  # re-review everything, ignoring existing ai-review tags
+./scanning/40-ai-review.sh                          # review not-yet-reviewed Critical/High findings
+./scanning/40-ai-review.sh --limit 5                 # try it on a small batch first
+./scanning/40-ai-review.sh --severities Critical      # narrower still
+./scanning/40-ai-review.sh --re-review               # re-review everything, ignoring existing ai-review tags
+AI_REVIEW_PROVIDER=anthropic ANTHROPIC_API_KEY=... ./scanning/40-ai-review.sh   # use a hosted model instead
+```
+
+## Note on the local LLM
+
+`scripts/services/llm/` (Ollama, pinned release + checksum) runs in its
+own `mgmt`-zone container, exposed through `ingress` the same way as
+every other service and reachable internally on `mgmt:11434`. Chosen
+specifically to answer the reason Incus/LXD was picked over KVM/Proxmox
+at the very start of this project — leave enough of the NUC's own
+resources unclaimed to run something like this later, rather than a full
+hypervisor's overhead eating into it.
+
+**CPU-only inference — no GPU offload.** This NUC's Intel Arc iGPU isn't
+something Ollama's standard Linux build uses; there's no OpenVINO/IPEX-LLM
+integration wired up (a real option for future work, not attempted here).
+
+**Real measured performance forced a smaller model than originally
+planned.** Started at `qwen2.5:14b`. A trivial two-token completion took
+82 seconds; a realistic review prompt took **11 minutes** for 30 output
+tokens (~15s/token). Investigated rather than assumed: `/sys/class/
+thermal/thermal_zone*/temp` showed one zone at 98°C under sustained load
+(right at typical Intel throttle thresholds), and `/proc/cpuinfo` showed
+core clocks scattered between ~1.9GHz and ~3.3GHz mid-inference — classic
+signs of thermal throttling on a laptop-class chip (Core Ultra 9 185H) in
+a compact NUC enclosure under sustained AVX load. Downsized to
+`qwen2.5:7b` (4.7GB, `Q4_K_M`) — roughly half the compute per token, which
+matters far more here than raw model capability for a sustained CPU batch
+workload.
+
+**Even the smaller model is still genuinely slow, and that's not solely
+thermal** — a clean test from a fully cooled start (thermal zones back
+down to 40-59°C) still took ~310 seconds (~9s/token) for a 34-token
+response, matching the "hot" run almost exactly. This means the ~9-10s/token
+ceiling reflects a real limit of CPU inference on this hardware (very
+likely `llama.cpp`'s parallel matrix-multiply fighting the Meteor Lake
+P-core/E-core hybrid scheduling, where threads landing on slower E-cores
+become the bottleneck for every synchronization step) — not just heat that
+would go away with better cooling. Confirmed CPU utilization was genuinely
+saturated throughout (763% of the container's 800% allocation) via `top`
+mid-request, ruling out a thread-count/affinity misconfiguration as the
+sole explanation.
+
+**What this means practically**: reviewing all ~450 active findings in one
+pass would take upwards of 36 hours — not viable as a one-shot backlog
+clear. Scoping `40-ai-review.sh` to Critical/High severity by default
+(79 findings, not 447) keeps a single run practical (still hours, but
+intended to run unattended in the background, not block on). Once the
+initial backlog is cleared, ongoing scheduled runs only review *new*
+findings each cycle (already-reviewed ones are skipped by default), which
+should stay fast regardless of the underlying per-token ceiling.
+
+```bash
+# verify Ollama is healthy and the model responds
+incus exec llm -- env OLLAMA_HOST=127.0.0.1:11434 ollama list
+curl -s http://<llm-address>:11434/api/generate \
+    -d '{"model": "qwen2.5:7b", "prompt": "reply with exactly: ready", "stream": false}'
 ```
 
 ## Note on Vault

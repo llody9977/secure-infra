@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Runs AI-assisted triage (40-ai-review.py) over every active finding.
-# Requires an LLM provider to be configured — see
-# scripts/services/scanning/ai_review_provider.py (defaults to Anthropic's
-# API via ANTHROPIC_API_KEY; export it before running this, or edit that
-# file's review_finding() to call a different provider). Without it, this
-# exits with a clear error rather than silently doing nothing.
+# Runs AI-assisted triage (40-ai-review.py) over every active finding,
+# using the local LLM (scripts/services/llm/) by default — no external API
+# calls or per-token cost. Set AI_REVIEW_PROVIDER=anthropic (+
+# ANTHROPIC_API_KEY) to use a hosted model instead; see
+# ai_review_provider.py for the pluggable interface.
 #
 # Run after 30-enrich-findings.sh — the review needs its EPSS/KEV/
 # reachability/asset-criticality context to be useful. See
@@ -20,13 +19,18 @@ source ../../../config/common.env
 source ../../../config/networks/zones.env
 source ../../../config/dns/hosts.env
 source ../../../config/scanning.env
+source ../../../config/llm.env
 
 DEFECTDOJO_CONTAINER="defectdojo"
 DEFECTDOJO_ADDRESS="$(resolve_host_ip "$DEFECTDOJO_CONTAINER")"
 DD_URL="https://${DEFECTDOJO_ADDRESS}:8443"
 
-if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
-    echo "ANTHROPIC_API_KEY is not set — see ai_review_provider.py to configure a provider." >&2
+export AI_REVIEW_PROVIDER="${AI_REVIEW_PROVIDER:-ollama}"
+if [ "$AI_REVIEW_PROVIDER" = "ollama" ]; then
+    export OLLAMA_URL="http://$(resolve_host_ip llm):11434"
+    export OLLAMA_MODEL
+elif [ "$AI_REVIEW_PROVIDER" = "anthropic" ] && [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+    echo "AI_REVIEW_PROVIDER=anthropic but ANTHROPIC_API_KEY is not set." >&2
     exit 1
 fi
 
