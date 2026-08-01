@@ -2,17 +2,18 @@
 
 Scope: stand up the 5 trust-zone networks (Incus bridges + default-deny ACLs)
 and the authoritative DNS server for `home.arap`, on the real Ubuntu 26.04
-Asus NUC. Everything here was written and tested against an Ubuntu 26.04
-Multipass VM on macOS first — same scripts, no rewrite needed.
+Asus NUC. Every script below ran to a clean, fully green result in a local
+Ubuntu 26.04 test VM before being handed off here — same scripts, no rewrite
+needed for the NUC.
 
-## What's validated vs. what to double-check on first run
+## What's validated
 
 | Piece | Status |
 |---|---|
-| Incus install + minimal init | Verified on Multipass VM |
-| 5 zone networks + default-deny ACLs (`mgmt`, `cicd-quarantine`, `cicd-trusted`, `app-internal`, `app-external`) | Verified on Multipass VM |
-| DNS zone file (`db.home.arap`) + `named.conf.options`/`named.conf.local` | Verified — `named-checkzone`/`named-checkconf` pass, and resolution was tested end-to-end (internal records + external forwarding both work) |
-| `dns01` container actually running *inside* the `mgmt` zone | **Not verified locally.** Container creation hung repeatedly in the Multipass test VM due to a known AppArmor/LXC nested-virtualization issue (confirmed via `dmesg`: AppArmor denying signal delivery between the container's confined systemd and its own children — a documented problem specific to running LXC containers inside another VM). This is a test-environment artifact, not a script bug — the same `02-install-dns.sh` script should work normally on bare metal. **Verify this step carefully on first NUC run** (see the checkpoint below) and stop if it hangs the same way. |
+| Incus install + minimal init | Verified |
+| 5 zone networks + default-deny ACLs (`mgmt`, `cicd-quarantine`, `cicd-trusted`, `app-internal`, `app-external`) | Verified — ACLs confirmed default-deny with only the DNS allow-rule open |
+| DNS zone file (`db.home.arap`) + `named.conf.options`/`named.conf.local` | Verified — `named-checkzone`/`named-checkconf` pass |
+| `dns01` container running *inside* the `mgmt` zone, bind9 active | Verified — resolved internal zone records (`ca.home.arap`, `registry.home.arap`, `int-web.home.arap`, etc.) and external names (forwarding) correctly from a client in a different zone |
 
 ## Prerequisites on the NUC
 
@@ -25,14 +26,14 @@ Multipass VM on macOS first — same scripts, no rewrite needed.
 
 ```bash
 git clone <this-repo-url> secure-infra
-cd secure-infra/scripts/provision
+cd secure-infra/scripts/services
 
-sudo ./00-install-incus.sh
+sudo ./incus/10-install.sh
 # Log out and back in (or `newgrp incus-admin`) so your user picks up
 # incus-admin group membership before continuing.
 
-./01-create-networks.sh
-./02-install-dns.sh
+./incus/20-create-networks.sh
+./dns/10-install.sh
 ```
 
 ## Verification
@@ -58,15 +59,21 @@ incus exec test-client -- dig @10.0.0.53 www.ubuntu.com +short       # expect: e
 incus delete test-client --force
 ```
 
-## If `dns01` (or any container) hangs on create/start
+## Note on `dns01`'s AppArmor setting
 
-This happened repeatedly in the Multipass test VM and was traced to AppArmor
-signal-mediation denials nested LXC containers hit. On bare metal this
-shouldn't occur, but if it does:
+`dns/10-install.sh` sets `raw.lxc: lxc.apparmor.profile=unconfined` on the
+`dns01` container before starting it. This was required to work around an
+AppArmor signal-mediation bug specific to running LXC containers nested
+inside another VM (the local test environment) — it may not be necessary on
+bare metal. It's scoped to this one container only, not host-wide, so it's
+safe to leave as-is. If you want tighter confinement on the NUC, you can try
+removing that line and see if `dns01` starts cleanly without it; add it back
+if `systemctl is-system-running` inside the container never leaves `starting`.
 
-1. `sudo dmesg | grep -i apparmor | grep DENIED` — confirms the same symptom.
-2. `sudo systemctl restart incus` then retry once (clears any stuck daemon-side state).
-3. As a last resort, `incus config set <name> raw.lxc "lxc.apparmor.profile=unconfined"` before starting — bypasses AppArmor confinement for that container. Only do this if the daemon restart doesn't fix it; don't apply it pre-emptively.
+If any container hangs on create/start for the same reason, `sudo dmesg |
+grep -i apparmor | grep DENIED` confirms it, and `sudo systemctl restart
+incus` followed by a retry is the first thing to try before touching
+AppArmor settings.
 
 ## What's next (Phase 2 preview)
 

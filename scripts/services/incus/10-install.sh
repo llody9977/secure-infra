@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Installs and minimally initializes Incus on Ubuntu 26.04.
-# Idempotent: safe to re-run on the Multipass dev VM or the NUC server.
+# Idempotent: safe to re-run.
 set -euo pipefail
+exec </dev/null   # never block on stdin — some remote-exec transports don't inherit /dev/null reliably
 cd "$(dirname "${BASH_SOURCE[0]}")"
-source ./lib.sh
+source ../lib.sh
 
 require_root_or_sudo
 
@@ -26,7 +27,7 @@ fi
 
 # The minimal init attaches a flat "incusbr0" bridge to the default profile.
 # We don't want an unmanaged flat network sitting alongside the zoned
-# networks created in 01-create-networks.sh, so strip it from the profile.
+# networks created in 20-create-networks.sh, so strip it from the profile.
 if incus profile device remove default eth0 2>/dev/null; then
     log "removed default flat network device from the 'default' profile"
 else

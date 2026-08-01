@@ -4,9 +4,10 @@
 # All other cross-zone traffic is added explicitly in later phases as real
 # services (registry, deploy targets, etc.) come online.
 set -euo pipefail
+exec </dev/null   # never block on stdin — some remote-exec transports don't inherit /dev/null reliably
 cd "$(dirname "${BASH_SOURCE[0]}")"
-source ./lib.sh
-source ../../config/networks/zones.env
+source ../lib.sh
+source ../../../config/networks/zones.env
 
 for entry in $ZONES; do
     zone="${entry%%:*}"
