@@ -54,18 +54,21 @@ done
 # Explicit allow: DNS (udp+tcp/53) reachable by every zone, into mgmt only.
 # Source list is every zone's actual CIDR (from zones.env), not an assumed
 # shared supernet — works even if zones don't share a common /8.
+#
+# Remove-then-add on every run rather than "add if missing": a description
+# match doesn't mean the source list is still correct — a zone added after
+# the rule first existed (e.g. "ingress") would silently be left out
+# forever otherwise. This keeps it self-correcting instead of create-once.
 all_cidrs="$(all_zone_cidrs | paste -sd, -)"
 mgmt_acl="mgmt-acl"
-if ! incus network acl show "$mgmt_acl" | grep -q "DNS from all zones (udp)"; then
-    incus network acl rule add "$mgmt_acl" ingress \
-        action=allow protocol=udp destination_port=53 source="$all_cidrs" \
-        description="DNS from all zones (udp)"
-fi
-if ! incus network acl show "$mgmt_acl" | grep -q "DNS from all zones (tcp)"; then
-    incus network acl rule add "$mgmt_acl" ingress \
-        action=allow protocol=tcp destination_port=53 source="$all_cidrs" \
-        description="DNS from all zones (tcp)"
-fi
+incus network acl rule remove "$mgmt_acl" ingress protocol=udp destination_port=53 --force 2>/dev/null || true
+incus network acl rule remove "$mgmt_acl" ingress protocol=tcp destination_port=53 --force 2>/dev/null || true
+incus network acl rule add "$mgmt_acl" ingress \
+    action=allow protocol=udp destination_port=53 source="$all_cidrs" \
+    description="DNS from all zones (udp)"
+incus network acl rule add "$mgmt_acl" ingress \
+    action=allow protocol=tcp destination_port=53 source="$all_cidrs" \
+    description="DNS from all zones (tcp)"
 
 log "zones and default-deny ACLs in place"
 incus network list
