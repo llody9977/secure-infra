@@ -23,6 +23,13 @@ host, a VM, whatever `config/` currently points at (see
   so presence in the registry means approved. The `cicd-quarantine` zone is
   reserved for a future ingestion runner that pulls and scans *external*
   vendor content before it's allowed to reach this same registry.
+- An `ingress` container: the only thing in this architecture with a foot on
+  the physical LAN. It's a plain nginx TCP-passthrough proxy (no TLS
+  termination — clients see the real backend's cert unchanged), exposed via
+  an Incus proxy device that makes the *host's* physical interface forward
+  port 443 into this one container. It fronts the registry via one narrow,
+  explicit ACL exception on `cicd-trusted-acl` (ingress zone → port 443
+  only) — no other zone gained any new reachability from this.
 
 ## Prerequisites on the target host
 
@@ -45,6 +52,7 @@ sudo ./incus/10-install.sh
 ./incus/20-create-networks.sh
 ./dns/10-install.sh
 ./registry/10-install.sh
+./ingress/10-install.sh   # only if you want the registry reachable from the LAN
 ```
 
 All of these are idempotent — re-running them after editing `config/` picks
@@ -87,6 +95,10 @@ sleep 12
 incus exec iso-test -- getent hosts registry.<domain>              # resolves
 incus exec iso-test -- curl -sk -m 5 -o /dev/null -w '%{http_code}\n' https://registry.<domain>/api/v2.0/systeminfo  # expect: 000 (blocked)
 incus delete iso-test --force
+
+# Ingress — from a machine on the LAN (not the NUC itself), once your DNS
+# points <domain>'s registry hostname at the NUC's LAN IP:
+curl -sk -o /dev/null -w '%{http_code}\n' https://<nuc-lan-ip>/api/v2.0/systeminfo   # expect: 200
 ```
 
 (`<dns01-address>` and `<domain>` come from your `config/` — see
@@ -141,6 +153,22 @@ container itself. **Any other container that needs to push/pull over TLS
 `/etc/harbor/ssl/registry.<domain>.crt` from the `registry` container
 (`incus file pull registry/etc/harbor/ssl/registry.<domain>.crt .`) and
 trust it the same way on the pushing container.
+
+## Note on why there's a dedicated ingress zone
+
+The first approach tried was simpler: put an Incus proxy device directly on
+the `registry` container (host 443 → registry's 443). It worked, but it
+means the registry container itself carries a host-exposed port — no
+chokepoint if a second service ever needs LAN exposure, and the
+highest-value target in `cicd-trusted` is also the one thing reachable from
+outside. Moving the proxy device to a separate, minimal `ingress` container
+and adding one explicit ACL rule for it to reach the registry keeps that
+exposure on a small, single-purpose component instead: if `ingress` is ever
+compromised, it's a plain nginx TCP proxy holding no credentials and no
+data, not the registry itself. Exposing a second service later means one
+more `server {}` block in `ingress`'s nginx config plus one more narrow ACL
+rule on that service's zone — never a change to how `ingress` itself is
+reached.
 
 ## What's next
 

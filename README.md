@@ -28,6 +28,8 @@ scripts/
       10-install.sh         # generate BIND9 config from config/*, stand up the DNS container
     registry/
       10-install.sh         # stand up the single Harbor registry (with Trivy) in cicd-trusted
+    ingress/
+      10-install.sh         # the one LAN-facing container: TCP-passthrough proxy into internal zones
 docs/
   CONFIGURATION.md          # every configurable value, what it controls, how to retarget
   DEPLOYMENT.md             # how to run this against a host
@@ -45,10 +47,12 @@ crosses a zone boundary unless an explicit allow rule exists. Today's zones:
 | `cicd-trusted` | The single Harbor registry (project `trusted`, immutable tags) and, later, the CI runner |
 | `app-internal` | Internal-only application tier (web/app/db) |
 | `app-external` | Public-facing application tier (web/app/db) |
+| `ingress` | The only zone with a foot on the physical LAN — one container, TCP-passthrough only, no other zone is ever directly reachable from outside the host |
 
-The only cross-zone rule that exists so far: every zone can reach `mgmt` on
-port 53 (DNS). Everything else stays deny-by-default until a real service
-needs a specific, narrow exception.
+Cross-zone rules that exist so far: every zone can reach `mgmt` on port 53
+(DNS), and `ingress` can reach `cicd-trusted` on port 443 (fronting the
+registry). Everything else stays deny-by-default until a real service needs
+a specific, narrow exception.
 
 ## Quick start
 
