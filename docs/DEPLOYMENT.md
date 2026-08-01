@@ -553,6 +553,84 @@ one-time step, and it's fully idempotent (re-fetches live threat-intel data
 and overwrites the previous enrichment, doesn't duplicate tags or metadata
 entries).
 
+## Note on false-positive/risk-acceptance persistence and scan-noise sources
+
+Reviewing DefectDojo's open findings surfaced two distinct problems, fixed
+differently:
+
+**Some "secret" findings were pure noise, not real secrets.** Of 64 total
+secret findings at the time this was investigated, only 8 were real. The
+rest split into two root causes:
+
+- **24 findings** were inside `opt/defectdojo/unittests/scans/...` —
+  DefectDojo's own test fixtures, deliberately fake sample credentials
+  (AWS keys, GitHub/GitLab/Slack tokens, Stripe keys) used to unit-test its
+  own secret-detection parsers. Fixed at the source: `config/scanning.env`'s
+  `SCAN_SKIP_DIRS_EXTRA` now excludes this path from the `defectdojo`
+  target's Trivy scan via `--skip-dirs`, confirmed by re-running `trivy fs`
+  directly and checking the raw JSON contains zero results under that path
+  before trusting DefectDojo's side of it.
+- **~30+ findings** sit inside `var/lib/containerd/.../snapshots/*` or
+  `var/lib/docker/rootfs/overlayfs/*` — Docker's own internal image-layer
+  storage on `registry`/`runner`/`defectdojo` (the three containers that run
+  Docker themselves). This is every historical build layer ever pulled or
+  built, not the running application — investigated and found real
+  duplication (e.g. the same `django_slack` "Slack Token" match, almost
+  certainly a false positive against a placeholder/example string in that
+  library's own source, appearing 3 times across 3 stale layers). **Left
+  unresolved on purpose**: excluding these paths entirely would also drop
+  the ~7.5% of findings in the same location that are genuine application-
+  dependency coverage (Python `site-packages` for the actual Django app),
+  since these scans run at the Incus-container OS level rather than
+  `trivy image` against the actual running Docker images — there's no other
+  vantage point that currently sees those files at all. The correct fix is
+  switching `registry`/`runner`/`defectdojo` to `trivy image` scans of their
+  actual running images (eliminates the noise and the duplication without
+  losing coverage) — noted here as known follow-up work, not silently
+  patched over with a blanket exclusion that trades real coverage for quiet
+  logs.
+
+**The 8 real secrets are genuine key material, expected by design, not
+leaks**: Harbor's own self-signed TLS key and internal core secret, the
+GitHub App private key `runner` needs to mint CI registration tokens, and
+DefectDojo's own self-signed nginx TLS key. Marked via DefectDojo's Risk
+Acceptance workflow (`/api/v2/risk_acceptance/`, not a direct
+`false_p`/`risk_accepted` PATCH on the finding — confirmed that path is
+rejected outright with `"Simple risk acceptance is disabled for this
+product, use the UI to accept this finding"`, since every product here has
+`enable_full_risk_acceptance=True`). One risk acceptance per **engagement**,
+not one covering everything — `accepted_findings` across multiple
+engagements is rejected with `"You are not permitted to add findings from
+multiple engagements"`, even though every engagement here happens to share
+the name `filesystem-scan`.
+
+**Making "certify as false positive" actually stick required switching from
+`import-scan` to `reimport-scan`.** `import-scan` unconditionally calls
+`Test.objects.create()` — every run made a brand-new Test, so a finding
+marked false positive or risk-accepted on one scan would simply reappear as
+a fresh "active" finding next time, since there was no previous Test for
+the new one to compare against. `reimport-scan` updates the existing test
+(auto-detected as "the latest test inside the engagement" when no
+`test_title` is given) and its reimporter explicitly skips reactivating any
+finding already marked `false_p`, `risk_accepted`, or `out_of_scope` when
+the same finding reappears (matched by Trivy's `hash_code` dedupe) —
+confirmed by reading `dojo/importers/default_reimporter.py` directly, then
+verified live: risk-accepted a finding, re-ran the scan, confirmed it
+stayed `risk_accepted=true, active=false` rather than reactivating.
+`20-scan-and-import.sh` now calls `/api/v2/reimport-scan/` on every run,
+first run included (its docstring confirms it auto-creates
+product/engagement/test on first use the same way import-scan does).
+
+**One real mistake made and fixed while doing this**: every earlier
+`import-scan` run (before the switch above) had left behind an orphaned
+Test per product from each previous scan — deleting them to clean up
+(`DELETE /api/v2/tests/<id>/`) is correct, but Test deletion cascades to
+its Findings, which also deleted the risk acceptances built on top of
+them. Redid the risk acceptances against the finding IDs that survived in
+the current (surviving) test after cleanup. Lesson for next time: clean up
+orphaned tests *before* building any risk acceptances or other findings-
+level annotations on top of the current data, not after.
+
 ## Note on routing multiple services through one port, not one port each
 
 DefectDojo was first exposed on its own host port (`8443`, matching the port
