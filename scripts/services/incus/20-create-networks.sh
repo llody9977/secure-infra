@@ -16,11 +16,7 @@ source ../../../config/dns/hosts.env
 # makes plain "dig registry.$DOMAIN" work from any container's default
 # resolver, not just explicit "dig @<dns01-ip>" queries. dns01 doesn't need
 # to exist yet; this is computed from config, not queried live.
-dns_entry="$(host_entry_for dns01)"
-dns_zone_name="${dns_entry%%:*}"
-dns_octet="${dns_entry#*:}"
-dns_cidr="$(zone_cidr_for "$dns_zone_name")"
-dns_address="$(host_ip "$dns_cidr" "$dns_octet")"
+dns_address="$(resolve_host_ip dns01)"
 
 for entry in $ZONES; do
     zone="${entry%%:*}"

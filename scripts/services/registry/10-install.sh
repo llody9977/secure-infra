@@ -22,11 +22,8 @@ HARBOR_URL="https://github.com/goharbor/harbor/releases/download/${HARBOR_VERSIO
 
 REGISTRY_CONTAINER="registry"
 REGISTRY_PROJECT="trusted"
-reg_entry="$(host_entry_for "$REGISTRY_CONTAINER")"
-REGISTRY_ZONE="${reg_entry%%:*}"
-REGISTRY_OCTET="${reg_entry#*:}"
-REGISTRY_CIDR="$(zone_cidr_for "$REGISTRY_ZONE")"
-REGISTRY_ADDRESS="$(host_ip "$REGISTRY_CIDR" "$REGISTRY_OCTET")"
+REGISTRY_ZONE="$(host_entry_for "$REGISTRY_CONTAINER" | cut -d: -f1)"
+REGISTRY_ADDRESS="$(resolve_host_ip "$REGISTRY_CONTAINER")"
 REGISTRY_FQDN="registry.${DOMAIN}"
 
 if container_exists "$REGISTRY_CONTAINER"; then

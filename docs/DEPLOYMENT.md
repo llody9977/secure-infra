@@ -96,10 +96,18 @@ incus exec iso-test -- getent hosts registry.<domain>              # resolves
 incus exec iso-test -- curl -sk -m 5 -o /dev/null -w '%{http_code}\n' https://registry.<domain>/api/v2.0/systeminfo  # expect: 000 (blocked)
 incus delete iso-test --force
 
-# Ingress — from a machine on the LAN (not the NUC itself), once your DNS
-# points <domain>'s registry hostname at the NUC's LAN IP:
+# Ingress — from a machine on the LAN (not the NUC itself):
 curl -sk -o /dev/null -w '%{http_code}\n' https://<nuc-lan-ip>/api/v2.0/systeminfo   # expect: 200
+dig @<nuc-lan-ip> registry.<domain> +short         # expect: registry's internal IP
+dig @<nuc-lan-ip> www.ubuntu.com +short            # expect: external IPs (forwarding works)
 ```
+
+To make `<domain>` resolve automatically on a LAN client instead of typing
+`dig @<nuc-lan-ip>` every time, point that client's DNS server at the NUC's
+LAN IP (in macOS: System Settings → Network → your interface → DNS, add the
+NUC's IP) — or set it as a conditional forwarder for just `<domain>` on
+your router/local resolver, if it supports that, so unrelated lookups don't
+route through the NUC.
 
 (`<dns01-address>` and `<domain>` come from your `config/` — see
 CONFIGURATION.md for how they're derived.)
@@ -153,6 +161,30 @@ container itself. **Any other container that needs to push/pull over TLS
 `/etc/harbor/ssl/registry.<domain>.crt` from the `registry` container
 (`incus file pull registry/etc/harbor/ssl/registry.<domain>.crt .`) and
 trust it the same way on the pushing container.
+
+## Note on the ingress container's port-53 binding
+
+`ingress/10-install.sh` proxies DNS (both TCP and UDP 53) to `dns01` the
+same way it proxies 443 to the registry. Two binding gotchas found and
+fixed here, both confirmed on this NUC:
+
+- **Inside the container:** `systemd-resolved`'s stub listener occupies
+  `127.0.0.53:53`/`127.0.0.54:53` by default, and nginx needs a wildcard
+  `0.0.0.0:53` bind for the passthrough — a wildcard bind conflicts with
+  *any* existing specific-address bind on the same port, so nginx failed to
+  start until the script disabled the stub listener (`DNSStubListener=no`
+  in `resolved.conf`) and repointed `/etc/resolv.conf` at systemd-resolved's
+  non-stub upstream file. Resolution still works the same afterward — this
+  only changes which local socket processes talk to, not what answers
+  queries.
+- **On the host:** every Incus zone's own dnsmasq already listens on port
+  53 on its own bridge IP (`10.0.0.1:53`, `10.1.0.1:53`, ...). The Incus
+  proxy device that exposes `ingress` to the LAN therefore can't bind
+  `0.0.0.0:53` either — it has to bind the host's actual LAN IP
+  specifically (auto-detected via `ip route get 1.1.1.1`), which doesn't
+  overlap with any of the bridge-specific binds. The same reasoning is why
+  the 443 proxy device also binds the LAN IP specifically rather than
+  `0.0.0.0`, even though nothing else currently conflicts on 443.
 
 ## Note on why there's a dedicated ingress zone
 

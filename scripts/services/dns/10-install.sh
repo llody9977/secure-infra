@@ -14,11 +14,8 @@ source ../../../config/networks/zones.env
 source ../../../config/dns/hosts.env
 
 DNS_CONTAINER="dns01"
-dns_entry="$(host_entry_for "$DNS_CONTAINER")"
-DNS_ZONE="${dns_entry%%:*}"
-DNS_OCTET="${dns_entry#*:}"
-DNS_CIDR="$(zone_cidr_for "$DNS_ZONE")"
-DNS_ADDRESS="$(host_ip "$DNS_CIDR" "$DNS_OCTET")"
+DNS_ZONE="$(host_entry_for "$DNS_CONTAINER" | cut -d: -f1)"
+DNS_ADDRESS="$(resolve_host_ip "$DNS_CONTAINER")"
 
 BUILD_DIR="$(mktemp -d)"
 trap 'rm -rf "$BUILD_DIR"' EXIT

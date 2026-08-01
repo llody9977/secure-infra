@@ -74,3 +74,14 @@ host_entry_for() {
     echo "unknown host '$name' (not in config/dns/hosts.env)" >&2
     return 1
 }
+
+# Resolve a hostname straight to its static IP, e.g. resolve_host_ip dns01
+# -> 10.0.0.53. Requires $ZONES and $HOSTS already sourced.
+resolve_host_ip() {
+    local name="$1" entry zone octet cidr
+    entry="$(host_entry_for "$name")" || return 1
+    zone="${entry%%:*}"
+    octet="${entry#*:}"
+    cidr="$(zone_cidr_for "$zone")" || return 1
+    host_ip "$cidr" "$octet"
+}
