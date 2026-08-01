@@ -38,6 +38,7 @@ INGRESS_ADDRESS="$(resolve_host_ip "$INGRESS_CONTAINER")"
 DNS_ADDRESS="$(resolve_host_ip dns01)"
 REGISTRY_ADDRESS="$(resolve_host_ip registry)"
 DEFECTDOJO_ADDRESS="$(resolve_host_ip defectdojo)"
+VAULT_ADDRESS="$(resolve_host_ip vault)"
 HOST_LAN_IP="$(host_lan_ip)"
 
 if container_exists "$INGRESS_CONTAINER"; then
@@ -81,7 +82,7 @@ incus exec "$INGRESS_CONTAINER" -- bash -c '
     printf "nameserver %s\nnameserver 1.1.1.1\n" "'"${DNS_ADDRESS}"'" > /etc/resolv.conf
 '
 
-log "configuring nginx stream proxy: single LAN:443, routed by SNI -> registry (${REGISTRY_ADDRESS}:443) / defectdojo (${DEFECTDOJO_ADDRESS}:8443)"
+log "configuring nginx stream proxy: single LAN:443, routed by SNI -> registry (${REGISTRY_ADDRESS}:443) / defectdojo (${DEFECTDOJO_ADDRESS}:8443) / vault (${VAULT_ADDRESS}:8200)"
 incus exec "$INGRESS_CONTAINER" -- bash -c "cat > /etc/nginx/nginx.conf" <<EOF
 user www-data;
 worker_processes auto;
@@ -104,6 +105,7 @@ stream {
     map \$ssl_preread_server_name \$backend {
         registry.${DOMAIN}    registry;
         defectdojo.${DOMAIN}  defectdojo;
+        vault.${DOMAIN}       vault;
         default               registry;
     }
 
@@ -113,6 +115,10 @@ stream {
 
     upstream defectdojo {
         server ${DEFECTDOJO_ADDRESS}:8443;
+    }
+
+    upstream vault {
+        server ${VAULT_ADDRESS}:8200;
     }
 
     server {
@@ -191,4 +197,4 @@ if ! incus network acl show cicd-trusted-acl | grep -q "ingress zone -> registry
         description="ingress zone -> registry"
 fi
 
-log "done. https://registry.${DOMAIN}, https://defectdojo.${DOMAIN} (both on 443, routed by SNI), and DNS for ${DOMAIN} all reachable from the LAN via this host's IP."
+log "done. https://registry.${DOMAIN}, https://defectdojo.${DOMAIN}, https://vault.${DOMAIN} (all on 443, routed by SNI), and DNS for ${DOMAIN} all reachable from the LAN via this host's IP."

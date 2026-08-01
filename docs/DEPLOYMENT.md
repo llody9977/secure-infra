@@ -67,6 +67,17 @@ host, a VM, whatever `config/` currently points at (see
   install, never the weak defaults shipped in DefectDojo's own compose
   file — see "Note on DefectDojo's docker-compose.yml gaps" below for two
   real gaps this surfaced and how they're patched around.
+- HashiCorp Vault (`vault`) in `mgmt`: the secrets store services fetch TLS
+  private keys and other long-lived credentials from at runtime, instead of
+  those keys sitting as permanent plaintext files on each container's own
+  disk. Pinned release, single-node deployment with integrated Raft
+  storage (no separate Consul cluster), a self-signed TLS listener, KV v2
+  secrets engine, and AppRole auth for machine-to-machine access. Exposed
+  through `ingress` (`https://vault.<domain>`, routed by SNI like every
+  other exposed service) as well as reachable internally on `mgmt:8200`
+  from every zone. See "Note on Vault" below for the honest tradeoffs —
+  what this actually buys you versus what it doesn't — and a real seal-
+  detection bug found and fixed while building it.
 - Trivy filesystem scanning (`scripts/services/scanning/`) across every
   container this repo deploys (`dns01`, `registry`, `ingress`, `runner`,
   `defectdojo` itself). Trivy is installed inside each target container
@@ -124,6 +135,7 @@ sudo ./incus/10-install.sh
 ./runner/10-install.sh
 
 ./defectdojo/10-install.sh
+./vault/10-install.sh    # save the root token + unseal key(s) it prints — see "Note on Vault"
 ./scanning/10-install-trivy.sh
 ./scanning/20-scan-and-import.sh
 ./scanning/30-enrich-findings.sh
@@ -228,6 +240,14 @@ TOKEN=$(curl -sk -X POST https://<defectdojo-address>:8443/api/v2/api-token-auth
     | grep -oP '"token":"\K[^"]*')
 curl -sk https://<defectdojo-address>:8443/api/v2/findings/?product_name=defectdojo\&limit=5 \
     -H "Authorization: Token $TOKEN"   # expect real CVE titles, not an empty result set
+
+# Vault
+incus list                       # vault should be RUNNING
+incus exec vault -- env VAULT_ADDR=https://127.0.0.1:8200 VAULT_SKIP_VERIFY=true vault status
+    # expect: Initialized true, Sealed false, HA Mode active
+curl -sk https://<vault-address>:8200/v1/sys/health -o /dev/null -w '%{http_code}\n'   # expect: 200
+# from the LAN, once ingress/10-install.sh has run:
+curl -sk https://vault.<domain>/v1/sys/health --resolve vault.<domain>:443:<nuc-lan-ip> -o /dev/null -w '%{http_code}\n'
 
 # Residual-risk enrichment: run it, then confirm the native fields it
 # populates actually changed from their post-import defaults (null/false)
@@ -783,6 +803,82 @@ export ANTHROPIC_API_KEY=...   # or wire up a different provider first
 ./scanning/40-ai-review.sh --limit 20   # try it on a small batch first
 ./scanning/40-ai-review.sh --re-review  # re-review everything, ignoring existing ai-review tags
 ```
+
+## Note on Vault
+
+Deployed after noticing (via the scanning pipeline's own secret-detection
+findings) that several real TLS private keys were sitting as permanent
+plaintext files on their containers' own disks — expected and by-design,
+not leaks, but a fair question: is that actually best practice? Vault
+doesn't make the answer "no keys on disk anywhere" (something has to hold
+the key material eventually, for any service that needs to present a
+certificate), but it does make the answer better: keys move from a
+standing file an attacker with disk access can just read, to something
+fetched at runtime through an authenticated, audited, individually-
+revocable channel.
+
+**Deployment choices, and why:**
+
+- **Integrated Raft storage**, not a separate Consul cluster — this is a
+  single-node deployment, and Raft is Vault's own supported storage
+  backend for exactly that case, no extra service to run.
+- **Shamir key-shares=1, threshold=1** (`config/vault.env`). A real
+  multi-operator deployment splits the unseal key across 3-5 people so no
+  single person can unseal Vault alone. That model doesn't apply to a
+  single admin on one NUC — more shares would just mean more copies of the
+  same key material to separately protect, with no actual separation-of-
+  duty benefit. Documented explicitly as a homelab-scale tradeoff, not
+  presented as if it were a production-grade setup.
+- **The root token and unseal key live in `/root/vault-init-credentials.json`
+  inside the `vault` container itself (600, root-only)** — the same
+  pattern as every other admin credential in this repo (Harbor, DefectDojo).
+  Worth being honest about the tension this creates: Vault's entire value
+  proposition is "don't leave the master key sitting on the same disk as
+  what it protects," and this does exactly that for its *own* bootstrap
+  secret. The alternative — printing it once and requiring the operator to
+  store it somewhere else entirely (a password manager, a different
+  machine) — is more correct but means a from-scratch redeploy requires a
+  human to be present and paying attention at exactly the right moment,
+  which didn't fit this session's fully-scripted, re-runnable deployment
+  model. If this ever moves beyond a single-admin homelab, this is the
+  first thing to change.
+- **Self-signed TLS listener**, same pattern as every other internal
+  service in this repo (Harbor, DefectDojo, ingress's own dnsmasq/nginx).
+- **`disable_mlock = true`** — Vault normally locks its memory pages to
+  prevent secrets from being swapped to disk, which needs `CAP_IPC_LOCK`;
+  an unprivileged Incus/LXC container doesn't reliably have that capability
+  available. Accepted as a non-issue here specifically because swap is
+  already disabled at the host level on this NUC, so the scenario mlock
+  protects against doesn't apply regardless.
+
+**A real bug found and fixed while building this**: `vault status`
+intentionally exits with code `2` when Vault is sealed — by design, not an
+error — even though it still emits fully valid JSON either way. The first
+version of this script piped that JSON through a parser under `set -o
+pipefail`, which meant the *pipeline's* reported exit status still came
+out non-zero (from the `vault status` stage) regardless of whether the
+parser itself succeeded, and a `|| echo True` fallback then ran *in
+addition to* the parser's own correct output — producing the literal
+two-line string `"True\nTrue"`, which never matched the single-line `"True"`
+the script was comparing against. Net effect: the script always concluded
+"already unsealed" and skipped unsealing, even when Vault was freshly
+initialized and definitely sealed — caught by directly checking `vault
+status`'s real state on the NUC rather than trusting the script's own log
+output, then fixed by checking the exit code directly (`0` = unsealed,
+`2` = sealed, anything else = a real error) instead of round-tripping
+through a JSON parse whose success or failure had no reliable relationship
+to the pipeline's own reported exit status.
+
+**What this doesn't solve, worth being explicit about**: any service that
+authenticates to Vault to fetch a secret needs its own Vault credential
+(an AppRole `role_id`/`secret_id`) — this doesn't eliminate "a secret has
+to exist somewhere to bootstrap trust," any more than any other secrets
+manager does. What it changes is the *shape* of that remaining secret:
+an AppRole credential can be scoped to read exactly one path, rotated or
+revoked independently of whatever it protects, and every read is logged
+in Vault's own audit trail — none of which was true of a bare private-key
+file. See the migration of the runner's GitHub App key (below /
+docs/DEPLOYMENT.md's next revision) for this pattern applied for real.
 
 ## What's next
 

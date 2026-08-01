@@ -78,5 +78,14 @@ incus network acl rule add "$mgmt_acl" ingress \
     action=allow protocol=tcp destination_port=8443 source="$all_cidrs" \
     description="DefectDojo UI/API from all zones"
 
+# Explicit allow: Vault's API (tcp/8200), reachable by every zone, into
+# mgmt only — same shared-core-service pattern. Every service that fetches
+# a secret at runtime (see scripts/services/vault/) needs this, the same
+# way every zone already needs dns01 and defectdojo.
+incus network acl rule remove "$mgmt_acl" ingress protocol=tcp destination_port=8200 --force 2>/dev/null || true
+incus network acl rule add "$mgmt_acl" ingress \
+    action=allow protocol=tcp destination_port=8200 source="$all_cidrs" \
+    description="Vault API from all zones"
+
 log "zones and default-deny ACLs in place"
 incus network list
