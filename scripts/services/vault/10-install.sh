@@ -215,6 +215,14 @@ else
     vroot vault auth enable approle
 fi
 
+log "enabling file audit logging"
+if vroot vault audit list -format=json | python3 -c "import json,sys; sys.exit(0 if len(json.load(sys.stdin)) > 0 else 1)"; then
+    log "audit logging already enabled, skipping"
+else
+    incus exec "$VAULT_CONTAINER" -- bash -c 'mkdir -p /var/log/vault && chown vault:vault /var/log/vault'
+    vroot vault audit enable file file_path=/var/log/vault/audit.log
+fi
+
 log "done. Vault API: ${VAULT_URL}  UI: ${VAULT_URL}/ui"
 log "root token + unseal key(s) are in ${CREDS_FILE} inside '$VAULT_CONTAINER' (600, root-only)"
 log "see docs/DEPLOYMENT.md's Note on Vault before treating this as done — read it."

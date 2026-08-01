@@ -5,9 +5,12 @@
 # job can't taint the next one. Registration tokens are minted on demand
 # from a GitHub App (App ID + private key), never a static long-lived PAT.
 #
-# The App's private key is NOT config — it's pushed directly from a file on
-# this host (see docs/DEPLOYMENT.md for how it gets here) and never
-# committed to git.
+# The App's private key itself lives in Vault (scripts/services/vault/),
+# not as a standing file on this container's disk — the runner
+# authenticates via a narrowly-scoped AppRole (read-only, exactly one KV
+# path) and fetches the key fresh into tmpfs for each registration cycle,
+# shredding it immediately after signing. Requires vault/10-install.sh to
+# have already run. See docs/DEPLOYMENT.md's "Note on Vault" for why.
 set -euo pipefail
 exec </dev/null   # never block on stdin — some remote-exec transports don't inherit /dev/null reliably
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -21,13 +24,10 @@ RUNNER_CONTAINER="runner"
 RUNNER_ZONE="$(host_entry_for "$RUNNER_CONTAINER" | cut -d: -f1)"
 RUNNER_ADDRESS="$(resolve_host_ip "$RUNNER_CONTAINER")"
 REGISTRY_FQDN="registry.${DOMAIN}"
+VAULT_ADDRESS="$(resolve_host_ip vault)"
+VAULT_URL="https://${VAULT_ADDRESS}:8200"
+VAULT_KV_PATH="secret/data/runner/github-app-key"
 PRIVATE_KEY_SRC="$HOME/secure-pipeline-runner-key.pem"
-
-if [ ! -f "$PRIVATE_KEY_SRC" ]; then
-    echo "Missing $PRIVATE_KEY_SRC — copy the GitHub App's private key here first:" >&2
-    echo "  scp ~/Downloads/secure-pipeline-runner.*.private-key.pem <this-host>:secure-pipeline-runner-key.pem" >&2
-    exit 1
-fi
 
 if container_exists "$RUNNER_CONTAINER"; then
     log "container '$RUNNER_CONTAINER' already exists, skipping create"
@@ -90,13 +90,71 @@ else
     "
 fi
 
-log "pushing the GitHub App private key (never committed to git)"
-incus file push "$PRIVATE_KEY_SRC" "$RUNNER_CONTAINER/home/gha/app-private-key.pem"
-incus exec "$RUNNER_CONTAINER" -- bash -c 'chown gha:gha /home/gha/app-private-key.pem && chmod 600 /home/gha/app-private-key.pem'
-# Now that it's safely inside the container (600, owned by gha, never
-# committed to git), don't leave a second plaintext copy sitting on the
-# host indefinitely.
-shred -u "$PRIVATE_KEY_SRC" 2>/dev/null || rm -f "$PRIVATE_KEY_SRC"
+VAULT_ROOT_TOKEN="$(incus exec vault -- python3 -c "import json; print(json.load(open('/root/vault-init-credentials.json'))['root_token'])")"
+
+log "ensuring vault policy + AppRole exist for the runner's GitHub App key"
+POLICY_JSON="$(python3 -c 'import json; print(json.dumps({"policy": "path \"'"$VAULT_KV_PATH"'\" {\n  capabilities = [\"read\"]\n}"}))')"
+curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/runner-github-app-key-read" \
+    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "$POLICY_JSON" >/dev/null
+
+curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/runner" \
+    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+    -d '{"token_policies": "runner-github-app-key-read", "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
+    >/dev/null
+
+ROLE_ID="$(curl -sk "${VAULT_URL}/v1/auth/approle/role/runner/role-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["role_id"])')"
+
+log "checking whether the GitHub App key is already stored in vault"
+KEY_HTTP_CODE="$(curl -sk -o /dev/null -w '%{http_code}' "${VAULT_URL}/v1/${VAULT_KV_PATH}" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
+if [ "$KEY_HTTP_CODE" = "200" ]; then
+    log "already in vault, skipping upload"
+else
+    if [ ! -f "$PRIVATE_KEY_SRC" ]; then
+        echo "Missing $PRIVATE_KEY_SRC — copy the GitHub App's private key here first:" >&2
+        echo "  scp ~/Downloads/secure-pipeline-runner.*.private-key.pem <this-host>:secure-pipeline-runner-key.pem" >&2
+        exit 1
+    fi
+    log "writing the GitHub App private key into vault (never committed to git, never touches the runner's own disk)"
+    python3 -c "
+import json, ssl, urllib.request
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+with open('${PRIVATE_KEY_SRC}') as f:
+    key = f.read()
+data = json.dumps({'data': {'private_key': key}}).encode()
+req = urllib.request.Request('${VAULT_URL}/v1/${VAULT_KV_PATH}', data=data,
+    headers={'X-Vault-Token': '${VAULT_ROOT_TOKEN}', 'Content-Type': 'application/json'}, method='POST')
+urllib.request.urlopen(req, context=ctx, timeout=30)
+"
+    # Now that it's safely in vault, don't leave a plaintext copy sitting on
+    # the host indefinitely.
+    shred -u "$PRIVATE_KEY_SRC" 2>/dev/null || rm -f "$PRIVATE_KEY_SRC"
+fi
+
+log "provisioning the runner's Vault AppRole credentials (role_id + secret_id)"
+TMP_ROLE_ID="$(mktemp)"
+printf '%s' "$ROLE_ID" > "$TMP_ROLE_ID"
+incus file push "$TMP_ROLE_ID" "$RUNNER_CONTAINER/home/gha/vault-role-id"
+shred -u "$TMP_ROLE_ID" 2>/dev/null || rm -f "$TMP_ROLE_ID"
+incus exec "$RUNNER_CONTAINER" -- bash -c 'chown gha:gha /home/gha/vault-role-id && chmod 600 /home/gha/vault-role-id'
+
+if incus exec "$RUNNER_CONTAINER" -- test -f /home/gha/vault-secret-id; then
+    log "runner already has a vault secret_id, skipping generation"
+else
+    SECRET_ID="$(curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/runner/secret-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["secret_id"])')"
+    TMP_SECRET_ID="$(mktemp)"
+    printf '%s' "$SECRET_ID" > "$TMP_SECRET_ID"
+    incus file push "$TMP_SECRET_ID" "$RUNNER_CONTAINER/home/gha/vault-secret-id"
+    shred -u "$TMP_SECRET_ID" 2>/dev/null || rm -f "$TMP_SECRET_ID"
+    incus exec "$RUNNER_CONTAINER" -- bash -c 'chown gha:gha /home/gha/vault-secret-id && chmod 600 /home/gha/vault-secret-id'
+fi
+
+# Clean up any pre-Vault deployment's standing key file — the whole point
+# of this migration is that it shouldn't exist anymore.
+incus exec "$RUNNER_CONTAINER" -- bash -c 'test -f /home/gha/app-private-key.pem && shred -u /home/gha/app-private-key.pem || true'
 
 log "writing the ephemeral register/run/deregister loop"
 CYCLE_SCRIPT="$(mktemp)"
@@ -109,20 +167,47 @@ APP_ID="${GITHUB_APP_ID}"
 INSTALLATION_ID="${GITHUB_APP_INSTALLATION_ID}"
 OWNER="${GITHUB_OWNER}"
 REPO="${GITHUB_REPO}"
-PRIVATE_KEY="/home/gha/app-private-key.pem"
+VAULT_URL="${VAULT_URL}"
+VAULT_KV_PATH="${VAULT_KV_PATH}"
 
 b64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 
+# Fetches the GitHub App private key fresh from Vault into tmpfs (never
+# persistent disk) for exactly one signing operation, then shreds it. No
+# standing copy of this key exists anywhere on this container between
+# cycles — only the Vault AppRole credentials (role_id + secret_id) do,
+# and those are individually revocable/rotatable in Vault without touching
+# the underlying GitHub App key at all.
+fetch_private_key() {
+    local role_id secret_id vault_token key_path
+    role_id="\$(cat /home/gha/vault-role-id)"
+    secret_id="\$(cat /home/gha/vault-secret-id)"
+    vault_token="\$(curl -sk -X POST "\${VAULT_URL}/v1/auth/approle/login" \\
+        -d "{\\"role_id\\":\\"\${role_id}\\",\\"secret_id\\":\\"\${secret_id}\\"}" \\
+        | jq -r .auth.client_token)"
+    [ -n "\$vault_token" ] && [ "\$vault_token" != "null" ] || return 1
+
+    key_path="/dev/shm/gha-app-key-\$\$.pem"
+    curl -sk -H "X-Vault-Token: \${vault_token}" "\${VAULT_URL}/v1/\${VAULT_KV_PATH}" \\
+        | jq -r .data.data.private_key > "\$key_path"
+    [ -s "\$key_path" ] || { rm -f "\$key_path"; return 1; }
+    chmod 600 "\$key_path"
+    echo "\$key_path"
+}
+
 mint_registration_token() {
-    local now iat exp header payload unsigned sig jwt installation_token
+    local now iat exp header payload unsigned sig jwt installation_token private_key
+    private_key="\$(fetch_private_key)" || return 1
+
     now=\$(date +%s)
     iat=\$((now - 60))
     exp=\$((now + 300))
     header='{"alg":"RS256","typ":"JWT"}'
     payload="{\\"iat\\":\${iat},\\"exp\\":\${exp},\\"iss\\":\${APP_ID}}"
     unsigned="\$(printf '%s' "\$header" | b64).\$(printf '%s' "\$payload" | b64)"
-    sig="\$(printf '%s' "\$unsigned" | openssl dgst -sha256 -sign "\$PRIVATE_KEY" | b64)"
+    sig="\$(printf '%s' "\$unsigned" | openssl dgst -sha256 -sign "\$private_key" | b64)"
     jwt="\${unsigned}.\${sig}"
+    shred -u "\$private_key" 2>/dev/null || rm -f "\$private_key"
 
     installation_token="\$(curl -sf -X POST \\
         -H "Authorization: Bearer \${jwt}" \\
@@ -187,6 +272,11 @@ WantedBy=multi-user.target
 EOF
 incus file push "$SERVICE_FILE" "$RUNNER_CONTAINER/etc/systemd/system/gha-runner.service"
 rm -f "$SERVICE_FILE"
-incus exec "$RUNNER_CONTAINER" -- bash -c 'systemctl daemon-reload && systemctl enable --now gha-runner'
+# `enable --now` alone doesn't restart an already-running service, so an
+# edit to runner-cycle.sh (or this systemd unit) would silently keep the
+# old process running in memory until the container next rebooted — hit
+# this directly migrating the GitHub App key to Vault, where the running
+# service kept using the pre-migration script until explicitly restarted.
+incus exec "$RUNNER_CONTAINER" -- bash -c 'systemctl daemon-reload && systemctl enable gha-runner && systemctl restart gha-runner'
 
 log "done. Check registration: incus exec $RUNNER_CONTAINER -- journalctl -u gha-runner -f"

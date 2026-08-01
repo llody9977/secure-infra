@@ -126,16 +126,17 @@ sudo ./incus/10-install.sh
 ./incus/20-create-networks.sh
 ./dns/10-install.sh
 ./registry/10-install.sh
-./ingress/10-install.sh   # only if you want the registry reachable from the LAN
+./defectdojo/10-install.sh
+./vault/10-install.sh    # save the root token + unseal key(s) it prints — see "Note on Vault"
 
 # Runner: create the GitHub App first (see "Setting up the CI runner's
 # GitHub App" below), then copy its private key onto this host before
-# running the script:
+# running the script — vault/10-install.sh must have already run, since
+# the key goes into Vault, not onto the runner's own disk:
 #   scp ~/Downloads/<app-name>.*.private-key.pem <this-host>:secure-pipeline-runner-key.pem
 ./runner/10-install.sh
 
-./defectdojo/10-install.sh
-./vault/10-install.sh    # save the root token + unseal key(s) it prints — see "Note on Vault"
+./ingress/10-install.sh   # only if you want registry/defectdojo/vault reachable from the LAN
 ./scanning/10-install-trivy.sh
 ./scanning/20-scan-and-import.sh
 ./scanning/30-enrich-findings.sh
@@ -282,9 +283,13 @@ once, by hand, through GitHub's UI (private key generation isn't scriptable):
 6. Put `GITHUB_APP_ID` and `GITHUB_APP_INSTALLATION_ID` in
    `config/runner.env`, copy the private key onto the target host as
    `secure-pipeline-runner-key.pem` in the deploying user's home directory,
-   then run `runner/10-install.sh` — it pushes the key into the container,
-   chmods it 600, deletes the host-side copy, and never touches it again
-   except to read it for signing.
+   then run `runner/10-install.sh` (requires `vault/10-install.sh` to have
+   already run) — it writes the key into Vault, not onto the runner
+   container's own disk, deletes the host-side copy once it's confirmed
+   stored, and the runner authenticates via a narrowly-scoped Vault AppRole
+   to fetch it fresh into tmpfs for each registration cycle. See "Note on
+   Vault" for the full design and a real bug (a stale running process not
+   picking up the migration) found while building this.
 
 **Personal-account limitation, worth knowing before scaling this up:**
 self-hosted runners on a personal GitHub account (not an organization) are
@@ -876,9 +881,32 @@ to exist somewhere to bootstrap trust," any more than any other secrets
 manager does. What it changes is the *shape* of that remaining secret:
 an AppRole credential can be scoped to read exactly one path, rotated or
 revoked independently of whatever it protects, and every read is logged
-in Vault's own audit trail — none of which was true of a bare private-key
-file. See the migration of the runner's GitHub App key (below /
-docs/DEPLOYMENT.md's next revision) for this pattern applied for real.
+in Vault's own audit trail (file audit device, `/var/log/vault/audit.log`
+inside the `vault` container — confirmed working by triggering a real
+AppRole login and secret read, then checking the log actually captured
+both) — none of which was true of a bare private-key file.
+
+**Applied for real**: the CI runner's GitHub App private key
+(`runner/10-install.sh`) no longer lives on the runner's own disk at all.
+It's written once into Vault's KV store, readable only through a policy
+scoped to that exact path (`secret/data/runner/github-app-key`, nothing
+else), and the runner authenticates via AppRole (`role_id` + `secret_id`,
+delivered once the same way the raw key used to be) to fetch it fresh into
+`/dev/shm` (tmpfs, never persistent disk) for exactly one JWT-signing
+operation per registration cycle, shredding it immediately after. Verified
+end to end on the real deployment, not just read through: restarted the
+runner service and watched it successfully mint a registration token,
+connect to GitHub, and reach "Listening for Jobs" — using a key it never
+wrote to disk.
+
+One more real bug found doing this migration: systemd's `enable --now`
+doesn't restart an already-running service, so replacing `runner-cycle.sh`
+on disk left the *old*, pre-migration process running in memory
+completely unaffected until it was explicitly `systemctl restart`ed by
+hand. `runner/10-install.sh` now always restarts the service explicitly
+rather than relying on `enable --now`, so a future edit to the cycle
+script (or the systemd unit) can't silently fail to take effect the same
+way.
 
 ## What's next
 
