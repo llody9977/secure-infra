@@ -48,6 +48,9 @@ scripts/
       30-enrich-findings.sh        # layer in EPSS/KEV/ransomware/reachability + asset criticality
       detect-reachable-packages.sh # pushed into each container by 30-*; best-effort reachability signal
       enrich_findings.py           # stdlib-only EPSS/KEV matching + DefectDojo API enrichment
+      40-ai-review.sh              # LLM-assisted triage of every active finding (suggest-only by default)
+      40-ai-review.py              # orchestrator: fetch findings, review, tag + note, narrow auto-act rule
+      ai_review_provider.py        # pluggable LLM call — no provider wired up until ANTHROPIC_API_KEY is set
 docs/
   CONFIGURATION.md          # every configurable value, what it controls, how to retarget
   DEPLOYMENT.md             # how to run this against a host

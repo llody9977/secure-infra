@@ -722,6 +722,68 @@ shows `--with-stream_ssl_preread_module` compiled into the same dynamic
 module as base `stream`) — there's no separate
 `libnginx-mod-stream-ssl-preread` package to install.
 
+## Note on AI-assisted finding triage
+
+`scripts/services/scanning/40-ai-review.sh` (+ `40-ai-review.py` +
+`ai_review_provider.py`) reviews every active finding with an LLM, using
+all the context already built up: CVE description, EPSS/KEV/ransomware
+status, the reachability tag, and the asset's criticality/role/zone. Run
+after `30-enrich-findings.sh`, since the review is only as good as that
+context.
+
+**Autonomy is deliberately narrow, and was a specific decision, not a
+default** — confirmed before building this: an LLM incorrectly dismissing
+a real vulnerability in a security tool is a worse failure mode than an
+LLM being merely slow or occasionally wrong when only *suggesting*. So:
+
+- **Every** active finding gets a written review — a DefectDojo Note with
+  the LLM's rationale, and a tag `ai-review:<disposition>:<confidence>`
+  (`confirmed_risk` / `likely_false_positive` / `needs_more_info` /
+  `likely_duplicate_noise`, each `high`/`medium`/`low` confidence). This
+  always happens; nothing is silently skipped.
+- The finding's actual status changes automatically **only** when *all*
+  hold: disposition is `likely_false_positive` or `likely_duplicate_noise`,
+  confidence is `high`, **and** an exact match (same component name,
+  component version, and CVE/secret title with the container-name prefix
+  stripped) already exists on a *different* product with `risk_accepted ==
+  true` — i.e. a human already went through DefectDojo's full Risk
+  Acceptance workflow for what is mechanically the identical finding
+  elsewhere. This isn't "the LLM is confident, so act" — it's "a human
+  already decided this exact case once, don't make them decide it again
+  for an identical duplicate." Every other active finding — the large
+  majority — stays exactly as it was: suggestion only, human decides.
+- Already-reviewed findings (tagged `ai-review:*`) are skipped on
+  subsequent runs unless `--re-review` is passed, since EPSS/KEV context
+  changes daily but a finding's actual content usually doesn't.
+
+**Provider-agnostic by design, no credentials wired up yet.**
+`ai_review_provider.py` defines one function, `review_finding(context) ->
+{disposition, confidence, rationale}` — the orchestrator only depends on
+that contract, not on which LLM answers it. The shipped reference
+implementation calls Anthropic's Messages API and requires
+`ANTHROPIC_API_KEY` in the environment; without it, `40-ai-review.sh` exits
+with a clear error rather than silently doing nothing. Swap the body of
+`review_finding()` entirely to point at a different provider (OpenAI, a
+local model, whatever) — nothing else in the pipeline needs to change.
+
+**Verified the orchestration itself (DefectDojo API calls, tagging, note-
+writing) works correctly with a stub provider before this was considered
+done** — real LLM review is untested pending an actual API key, but the
+plumbing around it (fetch active findings, build context, tag, write
+notes, apply the narrow auto-act rule) is. Caught and fixed one real bug
+doing this: the DefectDojo API client's token-fetch call was sending
+`Authorization: Token None` on the very request meant to *obtain* the
+token, which DefectDojo's API rejected with a 403 rather than the expected
+200 — fixed by only attaching the Authorization header when a token is
+actually available.
+
+```bash
+export ANTHROPIC_API_KEY=...   # or wire up a different provider first
+./scanning/40-ai-review.sh              # review every not-yet-reviewed active finding
+./scanning/40-ai-review.sh --limit 20   # try it on a small batch first
+./scanning/40-ai-review.sh --re-review  # re-review everything, ignoring existing ai-review tags
+```
+
 ## What's next
 
 Zones, DNS, registry, LAN ingress, the CI runner, DefectDojo, and filesystem
