@@ -51,6 +51,7 @@ scripts/
     scanning/
       10-install-trivy.sh          # install Trivy inside every scanned container
       20-scan-and-import.sh        # trivy fs scan each container, import results into DefectDojo
+      25-scan-images.sh            # trivy image scan of registry/defectdojo's actual Docker images
       30-enrich-findings.sh        # layer in EPSS/KEV/ransomware/reachability + asset criticality
       detect-reachable-packages.sh # pushed into each container by 30-*; best-effort reachability signal
       enrich_findings.py           # stdlib-only EPSS/KEV matching + DefectDojo API enrichment

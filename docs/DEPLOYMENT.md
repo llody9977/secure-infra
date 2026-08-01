@@ -95,6 +95,13 @@ host, a VM, whatever `config/` currently points at (see
   duplicate engagements. Runs from the NUC host itself — see "Note on the
   scanning pipeline's mgmt ACL exception" below for why that needed a new
   ACL rule, not just existing reachability.
+- Docker image scanning (`scripts/services/scanning/25-scan-images.sh`)
+  for every actual Docker image running inside `registry` (Harbor's own
+  stack) and `defectdojo` (its own docker-compose stack) — `trivy image`
+  against each image directly, not the filesystem-scan model above, since
+  these are immutable image-based artifacts, not long-lived VM-like
+  systems. See "Note on scanning Docker-hosted workloads by image, not by
+  filesystem" below for why the two need genuinely different treatment.
 - Residual-risk enrichment (`scripts/services/scanning/30-enrich-findings.sh`,
   run after `20-scan-and-import.sh`): raw CVE severity alone doesn't say
   what's actually worth acting on first, so every finding gets three more
@@ -146,6 +153,7 @@ sudo ./incus/10-install.sh
 ./ingress/10-install.sh   # only if you want registry/defectdojo/vault/llm reachable from the LAN
 ./scanning/10-install-trivy.sh
 ./scanning/20-scan-and-import.sh
+./scanning/25-scan-images.sh   # scans registry/defectdojo's actual Docker images directly
 ./scanning/30-enrich-findings.sh
 ./scanning/40-ai-review.sh   # optional — reviews Critical/High findings with the local LLM
 ```
@@ -979,6 +987,87 @@ hand. `runner/10-install.sh` now always restarts the service explicitly
 rather than relying on `enable --now`, so a future edit to the cycle
 script (or the systemd unit) can't silently fail to take effect the same
 way.
+
+## Note on scanning Docker-hosted workloads by image, not by filesystem
+
+Prompted by a straightforward question worth asking explicitly: for actual
+Docker containers (as opposed to the Incus system containers hosting
+them), does the "scan the running system's filesystem" model even apply?
+It doesn't, and the noise this repo had been fighting in `registry`'s and
+`defectdojo`'s scans was a direct symptom of using it anyway.
+
+**Two genuinely different things were being scanned by the same
+mechanism.** The Incus containers themselves (`dns01`, `ingress`, and the
+OS layer of `registry`/`runner`/`defectdojo`/`vault`/`llm`) behave like
+long-lived VMs — persistent OS disk, packages installed via `apt`, never
+rebuilt from an immutable artifact. `trivy fs /` is the right, necessary
+model there; there's no "image" to scan instead. But the Docker containers
+*running inside* `registry` (Harbor's own stack) and `defectdojo` (its own
+docker-compose stack) are immutable image-based artifacts — for those,
+industry practice is to scan the **image**, not the live running
+container's filesystem, and definitely not by walking the host's
+containerd/overlay2 storage from outside.
+
+**Checked whether Harbor's own native scanning already covers this before
+building anything new — it doesn't, yet.** `GET /api/v2.0/scanners`
+confirmed Harbor's Trivy scanner adapter is already configured and set as
+default. But `GET /api/v2.0/projects/trusted/repositories` came back
+empty — Harbor's registry has never had an image pushed to it, since no
+application has gone through the build→scan→push CI/CD pipeline yet.
+Harbor's native scanning only applies to images actually sitting in its
+registry, so it doesn't (and can't) cover Harbor's own vendor images
+(`goharbor/*-photon`, pulled directly from Docker Hub) or DefectDojo's
+self-built ones (`docker compose build`, never pushed anywhere) — neither
+ever passes through Harbor's registry at all.
+
+**The actual fix**: `scripts/services/scanning/25-scan-images.sh` runs
+`trivy image <ref>` directly against every image sitting in each Docker-
+hosting container's local image store (`config/scanning.env`'s
+`DOCKER_IMAGE_SCAN_TARGETS`) — Trivy can scan a local Docker image
+directly with no registry involved at all. Each image gets its own
+DefectDojo Test (`test_title`), not a shared one: calling `reimport-scan`
+repeatedly into the same engagement without a distinct `test_title` per
+image would "auto-detect the latest test" and reimport different images'
+scans into the *same* test, mixing up their findings — confirmed this
+matters by reading `reimport-scan`'s own docstring before assuming
+otherwise. Untagged/dangling images (`postgres:<none>`, `valkey:<none>` —
+pulled by digest, not tag) are scanned by image ID instead, since Trivy
+accepts either.
+
+**With clean image-level coverage now in place, the original noise-vs-
+coverage tradeoff resolved itself.** `config/scanning.env`'s
+`SCAN_SKIP_DIRS_COMMON` previously left `/var/lib/docker` and
+`/var/lib/containerd` unexcluded from `trivy fs`, despite being the
+single largest noise source (318 of 1198 findings), because blanket-
+excluding them would have also dropped the ~7.5% of findings there that
+were genuine application-dependency coverage (e.g. DefectDojo's own
+Python packages) — the *only* place that coverage was visible from at the
+time. Now that `25-scan-images.sh` covers those images properly and
+precisely, that real coverage no longer depends on the noisy path at all —
+so the exclusion is finally safe, and `SCAN_SKIP_DIRS_COMMON` now excludes
+both paths for real.
+
+**One real bug found running this for the first time**: `registry` has 11
+images and `defectdojo` has 4, but the very first run only scanned exactly
+one image from each before silently stopping with no error. Root cause:
+`while IFS='|' read -r ref image_id; do ... incus exec ... done <<<
+"$IMAGES"` — the `incus exec` calls *inside* the loop body inherit the
+same stdin the `while read` loop is consuming its input from, and reading
+from that shared stream inside the loop stole bytes meant for the next
+`read`, silently truncating the loop after one iteration. Fixed by reading
+from a separate file descriptor (`read ... <&3` / `done 3<<< "$IMAGES"`)
+instead of stdin, leaving FD 0 free for whatever runs inside the loop body.
+
+**Net result**: Harbor's 11 own component images are now visible to
+DefectDojo cleanly and completely for the first time (previously barely
+visible at all, buried and duplicated inside containerd noise) — and
+confirms, concretely, that choosing Photon OS (Harbor's own base) pays
+off: most of those images came back with single-digit finding counts,
+a fraction of the equivalent Ubuntu-based Incus container scans.
+
+```bash
+./scanning/25-scan-images.sh   # scan every actual Docker image directly
+```
 
 ## What's next
 
