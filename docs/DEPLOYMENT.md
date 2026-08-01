@@ -10,8 +10,8 @@ host, a VM, whatever `config/` currently points at (see
   default profile (containers should only ever attach to a named zone
   network, never a flat unmanaged one).
 - One Incus network per zone in `config/networks/zones.env`, each with a
-  default-deny ACL. The only cross-zone rule created so far: every zone can
-  reach `mgmt` on port 53.
+  default-deny ACL. Cross-zone rules created so far: every zone can reach
+  `mgmt` on port 53 (DNS) and port 8443 (DefectDojo's scan-import API).
 - A DNS container (`dns01`) inside whichever zone `config/dns/hosts.env`
   places it in, serving the domain from `config/common.env` — config
   generated fresh from `config/*` on every run, not committed as a static
@@ -47,6 +47,28 @@ host, a VM, whatever `config/` currently points at (see
   by the dedicated `gha` user — never root, never git). Runs Docker for job
   workloads, trusting the registry's cert the same way the registry
   container trusts its own.
+- DefectDojo (`defectdojo`) in `mgmt`: the vulnerability/inventory oversight
+  SSOT every scan in this repo reports into. It's a governance/oversight
+  tool, not a deployed application, so it sits alongside `dns01` in `mgmt`
+  rather than in `app-internal` (which is reserved for actual application
+  workloads). Deployed via DefectDojo's own documented docker-compose
+  method, pinned to a specific git tag *and* verified against the exact
+  commit it resolves to. All secrets (Django secret key, credential
+  encryption key, DB password, admin password) are freshly generated on
+  install, never the weak defaults shipped in DefectDojo's own compose
+  file — see "Note on DefectDojo's docker-compose.yml gaps" below for two
+  real gaps this surfaced and how they're patched around.
+- Trivy filesystem scanning (`scripts/services/scanning/`) across every
+  container this repo deploys (`dns01`, `registry`, `ingress`, `runner`,
+  `defectdojo` itself). Trivy is installed inside each target container
+  (pinned release + published checksum) and run as a self-contained
+  `trivy fs /` scan; the JSON report is pulled back to the host and
+  imported into DefectDojo via its `import-scan` API, one product per
+  container, re-imported into the same engagement on every run so
+  DefectDojo tracks new/resolved findings over time instead of piling up
+  duplicate engagements. Runs from the NUC host itself — see "Note on the
+  scanning pipeline's mgmt ACL exception" below for why that needed a new
+  ACL rule, not just existing reachability.
 
 ## Prerequisites on the target host
 
@@ -76,6 +98,10 @@ sudo ./incus/10-install.sh
 # running the script:
 #   scp ~/Downloads/<app-name>.*.private-key.pem <this-host>:secure-pipeline-runner-key.pem
 ./runner/10-install.sh
+
+./defectdojo/10-install.sh
+./scanning/10-install-trivy.sh
+./scanning/20-scan-and-import.sh
 ```
 
 All of these are idempotent — re-running them after editing `config/` picks
@@ -152,6 +178,26 @@ CONFIGURATION.md for how they're derived.)
 incus list                       # runner should be RUNNING
 incus exec runner -- journalctl -u gha-runner --no-pager -n 30   # look for "Listening for Jobs"
 gh api /repos/<owner>/<repo>/actions/runners --jq '.runners[] | {name, status, busy}'  # expect: status "online"
+
+# DefectDojo
+incus list                       # defectdojo should be RUNNING
+incus exec defectdojo -- bash -c 'cd /opt/defectdojo && docker compose ps'   # all services Up, initializer exited 0
+incus exec defectdojo -- docker inspect --format '{{.State.ExitCode}}' defectdojo-initializer-1   # expect: 0
+incus exec defectdojo -- curl -sk -o /dev/null -w '%{http_code}\n' https://localhost:8443/login   # expect: 200
+
+# Scanning: run the pipeline, then confirm real findings landed (never
+# trust "script exited 0" alone — this caught two real bugs during setup,
+# see the notes below)
+./scanning/10-install-trivy.sh
+./scanning/20-scan-and-import.sh
+# each line should read "'<container>' imported OK (N findings)" with N > 0
+
+PW=$(incus exec defectdojo -- cat /root/defectdojo-admin-password)
+TOKEN=$(curl -sk -X POST https://<defectdojo-address>:8443/api/v2/api-token-auth/ \
+    -H 'Content-Type: application/json' -d "{\"username\":\"admin\",\"password\":\"$PW\"}" \
+    | grep -oP '"token":"\K[^"]*')
+curl -sk https://<defectdojo-address>:8443/api/v2/findings/?product_name=defectdojo\&limit=5 \
+    -H "Authorization: Token $TOKEN"   # expect real CVE titles, not an empty result set
 ```
 
 ## Setting up the CI runner's GitHub App
@@ -308,15 +354,93 @@ more `server {}` block in `ingress`'s nginx config plus one more narrow ACL
 rule on that service's zone — never a change to how `ingress` itself is
 reached.
 
+## Note on DefectDojo's docker-compose.yml gaps
+
+Two real gaps in DefectDojo 3.1.305's own `docker-compose.yml`/entrypoint
+code were found and worked around, both the hard way — confirming a script
+exited 0 was not enough to trust either result; each required tracing the
+actual runtime behavior before believing the deployment worked.
+
+**`DD_DATABASE_URL` doesn't interpolate `DD_DATABASE_PASSWORD`.** The
+compose file's default for `DD_DATABASE_URL` is the literal hardcoded
+string `postgresql://defectdojo:defectdojo@postgres:5432/defectdojo` — it
+does not substitute `DD_DATABASE_PASSWORD` into it, because Docker Compose
+doesn't do nested variable interpolation inside a default value. Setting
+`DD_DATABASE_PASSWORD` alone only reaches the `postgres` service itself
+(which references it directly); every other service (`uwsgi`, `celery*`,
+`initializer`) connects via `DD_DATABASE_URL`, so those kept falling back to
+the literal default credentials and every DB connection from them failed
+with `password authentication failed for user "defectdojo"` — confirmed via
+`docker inspect <container> --format '{{range .Config.Env}}{{println .}}{{end}}'`
+showing the un-substituted literal string in effect. Fixed by setting
+`DD_DATABASE_URL` explicitly in the generated `.env` with the real password
+embedded (`defectdojo/10-install.sh` does this).
+
+**`DD_ADMIN_PASSWORD` isn't wired into the initializer's environment at
+all.** Unlike `DD_DATABASE_URL`/`DD_SECRET_KEY`/etc., this version's compose
+file never lists `DD_ADMIN_PASSWORD` under the `initializer` service's
+`environment:` block — so no matter what's in `.env`, the value never
+reaches the container process. `dojo/management/commands/
+complete_initialization.py`'s `ensure_admin_secrets()` silently falls back
+to generating its own random 22-character password when the env var is
+unset, and only ever surfaces it in the initializer container's transient
+stdout log (`docker compose logs initializer`) — never written anywhere
+persistent. The admin password `10-install.sh` generated and saved to
+`/root/defectdojo-admin-password` was therefore never the one actually in
+effect; login with it failed even though the deploy looked clean. Confirmed
+by reading `complete_initialization.py` directly rather than guessing, then
+fixed by patching the cloned `docker-compose.yml` in place (`sed`, anchored
+on the unique `DD_ADMIN_MAIL` line) to add
+`DD_ADMIN_PASSWORD: "${DD_ADMIN_PASSWORD}"` to the initializer's environment
+before building — verified by confirming the initializer's log no longer
+contains a generated "Admin password:" line, and that the password file's
+contents actually authenticate against the running instance.
+
+## Note on the scanning pipeline's mgmt ACL exception
+
+The scanning scripts (`scripts/services/scanning/`) run from the NUC host
+itself, not from inside any container, on the assumption that the host
+already reaches every zone — the same way `host -> dns01:53` has worked
+since the network was created. That assumption turned out to be only
+half true: it holds for DNS because `mgmt-acl` has an explicit allow rule
+for port 53 sourced from every zone's CIDR, but nothing had ever opened a
+path to DefectDojo's port 8443. The first end-to-end scan run hung
+indefinitely on the very first `import-scan` API call; `curl -v` in
+isolation showed the real symptom — `Connection timed out` reaching
+`<defectdojo-address>:8443` from the host, a network-layer default-deny
+drop, not an application error.
+
+Fixed the same way DNS was opened up, not as a one-off host exception:
+`incus/20-create-networks.sh` now adds a second explicit `mgmt-acl` rule,
+`tcp/8443` allowed from every zone's CIDR (`all_zone_cidrs`), following the
+identical remove-then-add idempotent pattern already used for port 53. This
+treats DefectDojo as a shared core service every zone can reach, the same
+category as DNS, rather than special-casing "the host" — which isn't a
+distinct concept in Incus's ACL model anyway (host-originated traffic into
+a zone bridge is filtered identically to any other zone-originated
+traffic). Anything else that needs to report scan results into DefectDojo
+later (a future CI job, an ingestion runner) gets this reachability for
+free.
+
+A second, smaller bug surfaced once connectivity was fixed: DefectDojo's
+`import-scan` endpoint validates the upload by **filename extension**, not
+content-type. The scan report is pulled from each container via
+`incus file pull` into a `mktemp`-generated path with no suffix, and the
+first real import attempt failed with `File extension "..." is not
+allowed`. Fixed by generating the local temp file with `mktemp --suffix=.json`.
+
 ## What's next
 
-Zones, DNS, registry, LAN ingress, and the CI runner are all running. Next:
-an ingestion runner in `cicd-quarantine` for external vendor content, and
-CA/IdP/IGA containers in `mgmt` alongside `dns01`. Each follows the same
-pattern — add its host(s) to `config/dns/hosts.env`, write
+Zones, DNS, registry, LAN ingress, the CI runner, DefectDojo, and filesystem
+scanning across every deployed component are all running. Next: an
+ingestion runner in `cicd-quarantine` for external vendor content, and
+CA/IdP/IGA containers in `mgmt` alongside `dns01` and `defectdojo`. Each
+follows the same pattern — add its host(s) to `config/dns/hosts.env`, write
 `scripts/services/<name>/10-install.sh` sourcing `config/common.env` +
 `config/networks/zones.env` + `config/dns/hosts.env` the same way the
-existing service scripts do.
+existing service scripts do. Once the ingestion runner exists, its pulled
+images become natural additions to `SCAN_TARGETS` in
+`config/scanning.env` alongside the container-level scans already running.
 
 The reusable scan workflows themselves live in the `secure-pipeline` repo
 this runner serves, not here — see that repo for the actual pipeline

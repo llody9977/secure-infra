@@ -4,8 +4,10 @@ Infrastructure-as-code for a network-segmented CI/CD pipeline: isolated
 trust zones (management, CI/CD ingestion/trusted, internal app, external
 app), each realized as an Incus-managed network with default-deny ACLs, plus
 the services that live inside them — DNS, a single Harbor registry, LAN
-ingress, and an ephemeral GitHub Actions runner today; CA/IdP/IGA and an
-ingestion runner follow the same pattern.
+ingress, an ephemeral GitHub Actions runner, DefectDojo as the
+vulnerability/inventory oversight SSOT, and Trivy filesystem scanning across
+every deployed component today; CA/IdP/IGA and an ingestion runner follow
+the same pattern.
 
 This repo is written to be **portable**: domain, subnets, and the per-host
 service catalog are all config, not hardcoded in scripts. Point it at a
@@ -21,6 +23,8 @@ config/
   dns/hosts.env            # hostname -> zone + IP offset, for every service host
   dns/lan-exposed.env      # hostnames that resolve to the LAN address (not internal IP) via ingress
   runner.env               # GitHub owner/repo + App ID/installation ID for the CI runner
+  defectdojo.env           # DefectDojo version pin (git tag + verified commit)
+  scanning.env             # Trivy version pin + which containers get scanned
 scripts/
   services/
     lib.sh                 # shared helpers (zone/host address math, existence checks)
@@ -35,6 +39,11 @@ scripts/
       10-install.sh         # the one LAN-facing container: TCP passthrough (443) + local DNS override (53)
     runner/
       10-install.sh         # ephemeral GitHub Actions runner: register -> run one job -> deregister -> repeat
+    defectdojo/
+      10-install.sh         # stand up DefectDojo (docker-compose) in mgmt, the scan-results SSOT
+    scanning/
+      10-install-trivy.sh   # install Trivy inside every scanned container
+      20-scan-and-import.sh # trivy fs scan each container, import results into DefectDojo
 docs/
   CONFIGURATION.md          # every configurable value, what it controls, how to retarget
   DEPLOYMENT.md             # how to run this against a host
@@ -47,7 +56,7 @@ crosses a zone boundary unless an explicit allow rule exists. Today's zones:
 
 | Zone | Purpose |
 |---|---|
-| `mgmt` | Shared core services — DNS, and later CA, IdP, IGA |
+| `mgmt` | Shared core services — DNS, DefectDojo (scan/vulnerability oversight), and later CA, IdP, IGA |
 | `cicd-quarantine` | Untrusted-artifact ingestion (external vendor image/package scanning, before it's allowed to reach the registry) |
 | `cicd-trusted` | The single Harbor registry (project `trusted`, immutable tags) and the ephemeral CI runner |
 | `app-internal` | Internal-only application tier (web/app/db) |
@@ -55,9 +64,9 @@ crosses a zone boundary unless an explicit allow rule exists. Today's zones:
 | `ingress` | The only zone with a foot on the physical LAN — one container, TCP-passthrough only, no other zone is ever directly reachable from outside the host |
 
 Cross-zone rules that exist so far: every zone can reach `mgmt` on port 53
-(DNS), and `ingress` can reach `cicd-trusted` on port 443 (fronting the
-registry). Everything else stays deny-by-default until a real service needs
-a specific, narrow exception.
+(DNS) and port 8443 (DefectDojo's scan-import API), and `ingress` can reach
+`cicd-trusted` on port 443 (fronting the registry). Everything else stays
+deny-by-default until a real service needs a specific, narrow exception.
 
 ## Quick start
 

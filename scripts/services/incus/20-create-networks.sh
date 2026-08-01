@@ -66,5 +66,17 @@ incus network acl rule add "$mgmt_acl" ingress \
     action=allow protocol=tcp destination_port=53 source="$all_cidrs" \
     description="DNS from all zones (tcp)"
 
+# Explicit allow: DefectDojo's UI/API (tcp/8443), reachable by every zone,
+# into mgmt only — same shared-core-service pattern as DNS above.
+# DefectDojo is the vulnerability/inventory SSOT every scan pipeline reports
+# into (see scripts/services/scanning/), the same way every zone already
+# needs dns01. Discovered missing the hard way: scanning orchestration run
+# from the NUC host itself timed out at the network layer reaching
+# defectdojo:8443, since only port 53 had ever been opened into mgmt.
+incus network acl rule remove "$mgmt_acl" ingress protocol=tcp destination_port=8443 --force 2>/dev/null || true
+incus network acl rule add "$mgmt_acl" ingress \
+    action=allow protocol=tcp destination_port=8443 source="$all_cidrs" \
+    description="DefectDojo UI/API from all zones"
+
 log "zones and default-deny ACLs in place"
 incus network list
