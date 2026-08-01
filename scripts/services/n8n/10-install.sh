@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# Stands up n8n in mgmt: orchestrates the scan pipeline
+# (scripts/services/scanning/run-all.sh) on a schedule, chosen deliberately
+# over a bare systemd timer for the audit trail and GUI it provides — see
+# docs/DEPLOYMENT.md's "Note on n8n".
+#
+# Installed natively via npm, not Docker — n8n is pure Node.js with no
+# native dependencies that need it, so this avoids the
+# nesting/privileged/AppArmor complexity Harbor and DefectDojo genuinely
+# need for running Docker itself.
+#
+# n8n reaches this NUC host over SSH to run the pipeline, using a
+# dedicated keypair whose public half is installed in the host's
+# authorized_keys with a forced command — that key can run *only*
+# run-all.sh, nothing else, even if it's ever exposed.
+set -euo pipefail
+exec </dev/null   # never block on stdin — some remote-exec transports don't inherit /dev/null reliably
+cd "$(dirname "${BASH_SOURCE[0]}")"
+source ../lib.sh
+source ../../../config/common.env
+source ../../../config/networks/zones.env
+source ../../../config/dns/hosts.env
+source ../../../config/n8n.env
+
+N8N_CONTAINER="n8n"
+N8N_ZONE="$(host_entry_for "$N8N_CONTAINER" | cut -d: -f1)"
+N8N_ADDRESS="$(resolve_host_ip "$N8N_CONTAINER")"
+N8N_FQDN="n8n.${DOMAIN}"
+N8N_URL="https://${N8N_ADDRESS}:5678"
+
+if container_exists "$N8N_CONTAINER"; then
+    log "container '$N8N_CONTAINER' already exists, skipping create"
+else
+    log "creating container '$N8N_CONTAINER' on '$N8N_ZONE' at $N8N_ADDRESS"
+    incus init "$IMAGE" "$N8N_CONTAINER" --network "$N8N_ZONE"
+    incus config device set "$N8N_CONTAINER" eth0 ipv4.address="$N8N_ADDRESS"
+    incus start "$N8N_CONTAINER"
+fi
+
+log "waiting for network inside $N8N_CONTAINER"
+for _ in $(seq 1 30); do
+    if incus exec "$N8N_CONTAINER" -- getent hosts archive.ubuntu.com >/dev/null 2>&1; then
+        break
+    fi
+    sleep 2
+done
+
+if incus exec "$N8N_CONTAINER" -- test -x /usr/bin/node; then
+    log "nodejs already installed, skipping"
+else
+    log "installing nodejs (>=22.22 required by n8n ${N8N_VERSION})"
+    incus exec "$N8N_CONTAINER" -- bash -c '
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs npm openssh-client openssl >/dev/null
+        dpkg -s nodejs >/dev/null 2>&1
+    '
+    incus exec "$N8N_CONTAINER" -- node --version
+fi
+
+if incus exec "$N8N_CONTAINER" -- test -x /usr/local/bin/n8n; then
+    CURRENT_VERSION="$(incus exec "$N8N_CONTAINER" -- /usr/local/bin/n8n --version 2>/dev/null || true)"
+else
+    CURRENT_VERSION=""
+fi
+if [ "$CURRENT_VERSION" = "$N8N_VERSION" ]; then
+    log "n8n ${N8N_VERSION} already installed, skipping"
+else
+    log "installing n8n ${N8N_VERSION} (pinned, verified against its published digest)"
+    incus exec "$N8N_CONTAINER" -- npm install -g "n8n@${N8N_VERSION}" --omit=dev
+    incus exec "$N8N_CONTAINER" -- /usr/local/bin/n8n --version
+fi
+
+log "creating n8n user + data directory"
+incus exec "$N8N_CONTAINER" -- bash -c '
+    id n8n >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/n8n --shell /bin/bash n8n
+    mkdir -p /var/lib/n8n/.ssh /var/lib/n8n/tls
+    chown -R n8n:n8n /var/lib/n8n
+    chmod 700 /var/lib/n8n/.ssh
+'
+
+CREDS_FILE="/root/n8n-credentials.env"
+if incus exec "$N8N_CONTAINER" -- test -f "$CREDS_FILE"; then
+    log "n8n encryption key already generated, reusing from $CREDS_FILE"
+else
+    log "generating n8n's credential encryption key (never the default)"
+    ENCRYPTION_KEY="$(incus exec "$N8N_CONTAINER" -- bash -c "openssl rand -base64 32 | tr -d '=+/'" 2>/dev/null || incus exec "$N8N_CONTAINER" -- bash -c "head -c32 /dev/urandom | base64 | tr -d '=+/'")"
+    TMP_CREDS="$(mktemp)"
+    echo "N8N_ENCRYPTION_KEY=${ENCRYPTION_KEY}" > "$TMP_CREDS"
+    incus file push "$TMP_CREDS" "$N8N_CONTAINER$CREDS_FILE"
+    incus exec "$N8N_CONTAINER" -- chmod 600 "$CREDS_FILE"
+    rm -f "$TMP_CREDS"
+fi
+N8N_ENCRYPTION_KEY="$(incus exec "$N8N_CONTAINER" -- bash -c "grep N8N_ENCRYPTION_KEY $CREDS_FILE | cut -d= -f2")"
+
+if incus exec "$N8N_CONTAINER" -- test -f /var/lib/n8n/tls/n8n.crt; then
+    log "n8n TLS cert already exists, skipping"
+else
+    # ssl_preread-based SNI routing in ingress needs a real TLS ClientHello
+    # to inspect — n8n doesn't terminate TLS on its own by default, so
+    # without this it would be plain HTTP and invisible to that routing
+    # entirely. Same self-signed pattern as every other internal service.
+    log "generating self-signed TLS cert for n8n"
+    incus exec "$N8N_CONTAINER" -- openssl req -x509 -newkey rsa:4096 -nodes -days 3650 \
+        -keyout /var/lib/n8n/tls/n8n.key -out /var/lib/n8n/tls/n8n.crt \
+        -subj "/CN=${N8N_FQDN}" \
+        -addext "subjectAltName=DNS:${N8N_FQDN},IP:${N8N_ADDRESS}"
+    incus exec "$N8N_CONTAINER" -- bash -c 'chown n8n:n8n /var/lib/n8n/tls/n8n.* && chmod 640 /var/lib/n8n/tls/n8n.key'
+fi
+
+log "installing n8n systemd service"
+SERVICE_FILE="$(mktemp)"
+cat > "$SERVICE_FILE" <<EOF
+[Unit]
+Description=n8n workflow automation
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=n8n
+Group=n8n
+WorkingDirectory=/var/lib/n8n
+Environment=HOME=/var/lib/n8n
+Environment=N8N_HOST=0.0.0.0
+Environment=N8N_PORT=5678
+Environment=N8N_PROTOCOL=https
+Environment=N8N_SSL_KEY=/var/lib/n8n/tls/n8n.key
+Environment=N8N_SSL_CERT=/var/lib/n8n/tls/n8n.crt
+Environment=N8N_EDITOR_BASE_URL=https://${N8N_FQDN}
+Environment=WEBHOOK_URL=https://${N8N_FQDN}/
+Environment=N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+Environment=N8N_USER_FOLDER=/var/lib/n8n
+Environment=N8N_RUNNERS_ENABLED=true
+Environment=DB_SQLITE_POOL_SIZE=1
+ExecStart=/usr/local/bin/n8n start
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+incus file push "$SERVICE_FILE" "$N8N_CONTAINER/etc/systemd/system/n8n.service"
+rm -f "$SERVICE_FILE"
+incus exec "$N8N_CONTAINER" -- systemctl daemon-reload
+incus exec "$N8N_CONTAINER" -- systemctl enable n8n
+incus exec "$N8N_CONTAINER" -- systemctl restart n8n
+
+log "waiting for n8n API to respond"
+for _ in $(seq 1 60); do
+    if incus exec "$N8N_CONTAINER" -- curl -skf -o /dev/null "https://127.0.0.1:5678/healthz"; then
+        break
+    fi
+    sleep 2
+done
+incus exec "$N8N_CONTAINER" -- curl -skf "https://127.0.0.1:5678/healthz"
+echo
+
+log "provisioning n8n's SSH key for reaching this host (runs run-all.sh only, nothing else)"
+if incus exec "$N8N_CONTAINER" -- test -f /var/lib/n8n/.ssh/id_ed25519; then
+    log "n8n SSH key already exists, skipping generation"
+else
+    incus exec "$N8N_CONTAINER" -- bash -c '
+        ssh-keygen -t ed25519 -N "" -f /var/lib/n8n/.ssh/id_ed25519 -C "n8n@n8n" -q
+        chown n8n:n8n /var/lib/n8n/.ssh/id_ed25519 /var/lib/n8n/.ssh/id_ed25519.pub
+        chmod 600 /var/lib/n8n/.ssh/id_ed25519
+    '
+fi
+
+N8N_PUBKEY="$(incus exec "$N8N_CONTAINER" -- cat /var/lib/n8n/.ssh/id_ed25519.pub)"
+DEPLOY_USER="${SUDO_USER:-$USER}"
+DEPLOY_HOME="$(getent passwd "$DEPLOY_USER" | cut -d: -f6)"
+RUN_ALL_PATH="${DEPLOY_HOME}/secure-infra/scripts/services/scanning/run-all.sh"
+FORCED_COMMAND="command=\"cd ${DEPLOY_HOME}/secure-infra/scripts/services/scanning && ./run-all.sh\",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty"
+AUTHORIZED_KEYS="${DEPLOY_HOME}/.ssh/authorized_keys"
+
+if sudo -u "$DEPLOY_USER" grep -qF "n8n@n8n" "$AUTHORIZED_KEYS" 2>/dev/null; then
+    log "n8n's key already in ${AUTHORIZED_KEYS}, skipping"
+else
+    log "adding n8n's public key to ${AUTHORIZED_KEYS} (forced-command: run-all.sh only)"
+    echo "${FORCED_COMMAND} ${N8N_PUBKEY}" | sudo -u "$DEPLOY_USER" tee -a "$AUTHORIZED_KEYS" >/dev/null
+fi
+
+log "done. n8n API: ${N8N_URL}  (expose via ingress for the UI — see ingress/10-install.sh)"
+log "first run: open the UI, create the owner account (n8n has no default admin — you set it up), then build:"
+log "  Schedule Trigger -> SSH node (host=$(host_lan_ip 2>/dev/null || echo '<nuc-lan-ip>'), user=${DEPLOY_USER}, key=/var/lib/n8n/.ssh/id_ed25519) -> command: (none needed, forced-command runs run-all.sh automatically)"

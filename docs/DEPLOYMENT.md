@@ -84,6 +84,15 @@ host, a VM, whatever `config/` currently points at (see
   exposed through `ingress` like every other service. See "Note on the
   local LLM" below for real measured throughput on this hardware and why
   the model ended up smaller than first planned.
+- n8n (`n8n`) in `mgmt`: orchestrates the scan pipeline on a schedule,
+  chosen over a bare systemd timer for its execution audit trail and GUI
+  to extend later. Installed natively via npm (no Docker needed for a
+  pure Node.js app), reachable internally on `mgmt:5678` and exposed
+  through `ingress`. Reaches this NUC host over SSH using a key whose
+  `authorized_keys` entry is a forced command — it can run *only*
+  `scripts/services/scanning/run-all.sh`, nothing else. See "Note on n8n"
+  below for the full design and a real TLS/SNI-routing gap caught before
+  it became a deployed bug.
 - Trivy filesystem scanning (`scripts/services/scanning/`) across every
   container this repo deploys (`dns01`, `registry`, `ingress`, `runner`,
   `defectdojo` itself). Trivy is installed inside each target container
@@ -150,12 +159,14 @@ sudo ./incus/10-install.sh
 ./runner/10-install.sh
 
 ./llm/10-install.sh       # pulls a multi-GB model on first run — takes a while
-./ingress/10-install.sh   # only if you want registry/defectdojo/vault/llm reachable from the LAN
+./n8n/10-install.sh       # orchestrates the scan pipeline on a schedule — see "Note on n8n"
+./ingress/10-install.sh   # only if you want registry/defectdojo/vault/llm/n8n reachable from the LAN
 ./scanning/10-install-trivy.sh
 ./scanning/20-scan-and-import.sh
 ./scanning/25-scan-images.sh   # scans registry/defectdojo's actual Docker images directly
 ./scanning/30-enrich-findings.sh
 ./scanning/40-ai-review.sh   # optional — reviews Critical/High findings with the local LLM
+# or run all four scan steps in order: ./scanning/run-all.sh (what n8n's scheduled workflow calls)
 ```
 
 All of these are idempotent — re-running them after editing `config/` picks
@@ -1067,6 +1078,80 @@ a fraction of the equivalent Ubuntu-based Incus container scans.
 
 ```bash
 ./scanning/25-scan-images.sh   # scan every actual Docker image directly
+```
+
+## Note on n8n
+
+The scan pipeline (`20-scan-and-import.sh` → `25-scan-images.sh` →
+`30-enrich-findings.sh` → `40-ai-review.sh`, chained as
+`scripts/services/scanning/run-all.sh`) was entirely manual until now — it
+only ran when someone remembered to run it. A bare systemd timer would
+have solved "run it periodically" with almost no added complexity or
+attack surface. n8n was chosen instead anyway, deliberately: what it adds
+over a timer is a persistent execution audit trail (every run, its
+duration, success/failure, logged and queryable) and a GUI to extend
+later — Slack/email alerts on new Critical/KEV findings, a human-approval
+step before an AI-suggested disposition gets applied, whatever comes up —
+without touching the underlying pipeline scripts at all. That tradeoff
+(a new service, its own web UI and credential surface, versus a timer's
+near-zero footprint) is worth being explicit about, not just assumed.
+
+**Installed natively via npm, not Docker.** n8n is pure Node.js with no
+native dependencies that need containerization — running it via Docker
+would mean adopting Harbor/DefectDojo's `security.nesting` +
+`security.privileged` tradeoffs for no real benefit here. Pinned to a
+specific release + published digest (`config/n8n.env`), same as every
+other pinned version in this repo.
+
+**n8n reaches this NUC host over SSH, not the other way around** — the
+scan scripts assume they're running on the host itself (they use `incus
+exec` throughout to reach into other containers), so n8n's workflow
+triggers them via an SSH node rather than trying to reimplement that
+logic inside a container that has no `incus` access at all. The key n8n
+uses for this is scoped as narrowly as Vault's AppRole credentials were:
+a dedicated ed25519 keypair, installed in the deploying user's
+`authorized_keys` with a **forced command** —
+`command="cd .../scanning && ./run-all.sh",no-port-forwarding,
+no-X11-forwarding,no-agent-forwarding,no-pty` — so that key can run
+*only* `run-all.sh`, regardless of what command is actually requested
+over that connection. Even if n8n's container or its stored credential
+were ever compromised, this key can't be used for anything else on the
+host. Verified the keypair itself is internally consistent
+(`ssh-keygen -y` on the private key matches the pushed public key) before
+trusting the mechanism.
+
+**A real gap found before it caused a real problem**: n8n doesn't
+terminate TLS by default (plain HTTP), but `ingress`'s SNI-based routing
+(`ssl_preread`) only works by inspecting a real TLS ClientHello — a plain-
+HTTP backend is invisible to it entirely, not just misrouted. Caught this
+before wiring up the ingress map entry, not after deploying and finding it
+broken: generated a self-signed cert for n8n (same pattern as every other
+internal service) and set `N8N_SSL_KEY`/`N8N_SSL_CERT` so it serves HTTPS
+like everything else exposed through `ingress`.
+
+**First-run step that's genuinely left to the UI, not scripted**: n8n has
+no default admin account — the very first visit to its UI prompts you to
+create the owner account yourself, and building the actual
+`Schedule Trigger -> SSH node` workflow is done visually. This isn't
+inconsistency with the rest of this repo's "everything is code" approach —
+scripting n8n's own workflow-JSON creation via its API was investigated
+and set aside as more fragile than valuable for a two-node workflow, and
+the whole reason n8n exists in this stack rather than a timer is its GUI,
+so building the first workflow through it is the natural path, not a
+shortcut. The **infrastructure** (the container, the service, the SSH
+mechanism it triggers, the restriction on what that key can do) is fully
+scripted and reproducible; only the workflow's own logic is a manual,
+one-time step.
+
+```bash
+# verify n8n is healthy
+curl -sk https://<n8n-address>:5678/healthz
+
+# open the UI (create the owner account on first visit), then build:
+#   Schedule Trigger (e.g. daily) -> SSH node
+#     host: <nuc-lan-ip>, user: <deploying user>, key: /var/lib/n8n/.ssh/id_ed25519
+#     (no command needed — the forced-command runs run-all.sh automatically
+#     regardless of what the SSH node sends)
 ```
 
 ## What's next

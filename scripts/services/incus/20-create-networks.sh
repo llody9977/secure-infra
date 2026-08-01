@@ -96,5 +96,16 @@ incus network acl rule add "$mgmt_acl" ingress \
     action=allow protocol=tcp destination_port=11434 source="$all_cidrs" \
     description="Local LLM API from all zones"
 
+# Explicit allow: n8n's API/UI (tcp/5678), reachable by every zone, into
+# mgmt only — same shared-core-service pattern. n8n itself reaches out to
+# this NUC host over SSH (egress is unrestricted by default, no rule
+# needed for that direction) to run the scan pipeline; this rule is for
+# reaching n8n's own UI/webhooks from elsewhere, same as every other
+# service here.
+incus network acl rule remove "$mgmt_acl" ingress protocol=tcp destination_port=5678 --force 2>/dev/null || true
+incus network acl rule add "$mgmt_acl" ingress \
+    action=allow protocol=tcp destination_port=5678 source="$all_cidrs" \
+    description="n8n API/UI from all zones"
+
 log "zones and default-deny ACLs in place"
 incus network list

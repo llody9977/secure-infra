@@ -27,6 +27,7 @@ config/
   defectdojo.env           # DefectDojo version pin (git tag + verified commit)
   vault.env                # Vault version pin + Shamir key-shares/threshold + KV mount path
   llm.env                  # Ollama version pin + model tag for the AI-review pipeline
+  n8n.env                  # n8n version pin + digest
   scanning.env             # Trivy version pin + which containers get scanned
 scripts/
   services/
@@ -48,6 +49,8 @@ scripts/
       10-install.sh         # stand up Vault in mgmt: init, unseal, enable KV v2 + AppRole auth
     llm/
       10-install.sh         # stand up Ollama in mgmt, pull the pinned model (CPU-only inference)
+    n8n/
+      10-install.sh         # stand up n8n in mgmt; SSHes into this host to run the scan pipeline
     scanning/
       10-install-trivy.sh          # install Trivy inside every scanned container
       20-scan-and-import.sh        # trivy fs scan each container, import results into DefectDojo
@@ -55,6 +58,7 @@ scripts/
       30-enrich-findings.sh        # layer in EPSS/KEV/ransomware/reachability + asset criticality
       detect-reachable-packages.sh # pushed into each container by 30-*; best-effort reachability signal
       enrich_findings.py           # stdlib-only EPSS/KEV matching + DefectDojo API enrichment
+      run-all.sh                   # chains all four scan steps — the command n8n's key is restricted to
       40-ai-review.sh              # LLM-assisted triage of Critical/High findings (suggest-only by default)
       40-ai-review.py              # orchestrator: fetch findings, review, tag + note, narrow auto-act rule
       ai_review_provider.py        # pluggable LLM call — defaults to the local Ollama model
@@ -70,7 +74,7 @@ crosses a zone boundary unless an explicit allow rule exists. Today's zones:
 
 | Zone | Purpose |
 |---|---|
-| `mgmt` | Shared core services — DNS, DefectDojo (scan/vulnerability oversight), Vault (secrets), a local LLM (AI-assisted triage), and later CA, IdP, IGA |
+| `mgmt` | Shared core services — DNS, DefectDojo (scan/vulnerability oversight), Vault (secrets), a local LLM (AI-assisted triage), n8n (scheduled scan orchestration), and later CA, IdP, IGA |
 | `cicd-quarantine` | Untrusted-artifact ingestion (external vendor image/package scanning, before it's allowed to reach the registry) |
 | `cicd-trusted` | The single Harbor registry (project `trusted`, immutable tags) and the ephemeral CI runner |
 | `app-internal` | Internal-only application tier (web/app/db) |
@@ -79,9 +83,10 @@ crosses a zone boundary unless an explicit allow rule exists. Today's zones:
 
 Cross-zone rules that exist so far: every zone can reach `mgmt` on port 53
 (DNS), port 8443 (DefectDojo's scan-import API), port 8200 (Vault's API),
-and port 11434 (the local LLM's API), and `ingress` can reach
-`cicd-trusted` on port 443 (fronting the registry). Everything else stays
-deny-by-default until a real service needs a specific, narrow exception.
+port 11434 (the local LLM's API), and port 5678 (n8n's API/editor), and
+`ingress` can reach `cicd-trusted` on port 443 (fronting the registry).
+Everything else stays deny-by-default until a real service needs a
+specific, narrow exception.
 
 ## Quick start
 
