@@ -1,0 +1,31 @@
+$TTL    3600
+@       IN      SOA     dns01.home.arap. admin.home.arap. (
+                        2026073101 ; serial (YYYYMMDDNN, bump on every edit)
+                        3600       ; refresh
+                        900        ; retry
+                        604800     ; expire
+                        3600 )     ; negative cache TTL
+@       IN      NS      dns01.home.arap.
+
+; --- mgmt zone (10.0.0.0/16) ---
+dns01           IN      A       10.0.0.53
+ca              IN      A       10.0.0.10
+idp             IN      A       10.0.0.11
+iga             IN      A       10.0.0.12
+
+; --- cicd-trusted zone (10.2.0.0/16) ---
+registry        IN      A       10.2.0.10
+runner          IN      A       10.2.0.11
+
+; --- cicd-quarantine zone (10.1.0.0/16) ---
+proxy           IN      A       10.1.0.10
+
+; --- app-internal zone (10.3.0.0/16) ---
+int-web         IN      A       10.3.0.10
+int-app         IN      A       10.3.0.11
+int-db          IN      A       10.3.0.12
+
+; --- app-external zone (10.4.0.0/16) ---
+ext-web         IN      A       10.4.0.10
+ext-app         IN      A       10.4.0.11
+ext-db          IN      A       10.4.0.12

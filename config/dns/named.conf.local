@@ -1,0 +1,5 @@
+zone "home.arap" {
+    type master;
+    file "/etc/bind/db.home.arap";
+    allow-transfer { none; };
+};

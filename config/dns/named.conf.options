@@ -1,0 +1,19 @@
+acl internal-zones { 10.0.0.0/8; };
+
+options {
+    directory "/var/cache/bind";
+
+    recursion yes;
+    allow-recursion { internal-zones; };
+    allow-query { internal-zones; };
+    allow-query-cache { internal-zones; };
+
+    forwarders {
+        1.1.1.1;
+        9.9.9.9;
+    };
+
+    dnssec-validation auto;
+    listen-on { any; };
+    listen-on-v6 { none; };
+};
