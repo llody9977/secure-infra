@@ -3,8 +3,10 @@
 # with a foot on the physical LAN (via Incus proxy devices forwarding the
 # host's ports 443 and 53 into this container). Two small single-purpose
 # services, not one: nginx does plain TCP passthrough for 443 (no TLS
-# termination — clients see the real backend cert unchanged), and a local
-# dnsmasq answers DNS for the LAN.
+# termination — clients see the real backend cert unchanged), routing to
+# one of several backends by SNI hostname (ssl_preread) so every exposed
+# service shares the single port 443 chokepoint instead of consuming a new
+# host port each — and a local dnsmasq answers DNS for the LAN.
 #
 # DNS needs its own resolver here rather than just relaying to dns01,
 # because of a real constraint: dns01 always answers with a host's true
@@ -35,6 +37,7 @@ INGRESS_CIDR="$(zone_cidr_for "$INGRESS_ZONE")"
 INGRESS_ADDRESS="$(resolve_host_ip "$INGRESS_CONTAINER")"
 DNS_ADDRESS="$(resolve_host_ip dns01)"
 REGISTRY_ADDRESS="$(resolve_host_ip registry)"
+DEFECTDOJO_ADDRESS="$(resolve_host_ip defectdojo)"
 HOST_LAN_IP="$(host_lan_ip)"
 
 if container_exists "$INGRESS_CONTAINER"; then
@@ -78,7 +81,7 @@ incus exec "$INGRESS_CONTAINER" -- bash -c '
     printf "nameserver %s\nnameserver 1.1.1.1\n" "'"${DNS_ADDRESS}"'" > /etc/resolv.conf
 '
 
-log "configuring nginx stream proxy: LAN:443 -> registry (${REGISTRY_ADDRESS})"
+log "configuring nginx stream proxy: single LAN:443, routed by SNI -> registry (${REGISTRY_ADDRESS}:443) / defectdojo (${DEFECTDOJO_ADDRESS}:8443)"
 incus exec "$INGRESS_CONTAINER" -- bash -c "cat > /etc/nginx/nginx.conf" <<EOF
 user www-data;
 worker_processes auto;
@@ -90,15 +93,32 @@ events {
 }
 
 # Plain TCP passthrough, not an HTTP reverse proxy: no cert is terminated
-# or re-issued here, so there's exactly one cert to manage (the backend's)
-# and clients see it directly, unchanged. Add one more \`server {}\` block
-# per additional exposed TCP service, each with its own upstream — the
-# upstream is a raw IP, not a hostname, so it doesn't depend on this
+# or re-issued here, so clients see each backend's real cert unchanged.
+# ssl_preread inspects the TLS ClientHello's SNI without terminating the
+# handshake, so one port 443 can front multiple backends by hostname
+# instead of consuming a new host port per exposed service. Add one more
+# map entry + upstream block per additional exposed service — the upstream
+# addresses are raw IP:port, not hostnames, so this doesn't depend on this
 # container's own DNS resolution at all.
 stream {
+    map \$ssl_preread_server_name \$backend {
+        registry.${DOMAIN}    registry;
+        defectdojo.${DOMAIN}  defectdojo;
+        default               registry;
+    }
+
+    upstream registry {
+        server ${REGISTRY_ADDRESS}:443;
+    }
+
+    upstream defectdojo {
+        server ${DEFECTDOJO_ADDRESS}:8443;
+    }
+
     server {
         listen 443;
-        proxy_pass ${REGISTRY_ADDRESS}:443;
+        ssl_preread on;
+        proxy_pass \$backend;
     }
 }
 EOF
@@ -150,6 +170,10 @@ add_lan_proxy() {
     incus config device remove "$INGRESS_CONTAINER" "$name" 2>/dev/null || true
     incus config device add "$INGRESS_CONTAINER" "$name" proxy listen="$listen" connect="$connect"
 }
+# A single lan-https device covers every SNI-routed backend on 443 now —
+# defectdojo no longer needs its own host port (lan-defectdojo, from before
+# SNI routing existed, is removed below if present).
+incus config device remove "$INGRESS_CONTAINER" lan-defectdojo 2>/dev/null || true
 add_lan_proxy lan-https "tcp:${HOST_LAN_IP}:443" tcp:127.0.0.1:443
 add_lan_proxy lan-dns-tcp "tcp:${HOST_LAN_IP}:53" tcp:127.0.0.1:53
 add_lan_proxy lan-dns-udp "udp:${HOST_LAN_IP}:53" udp:127.0.0.1:53
@@ -157,8 +181,9 @@ add_lan_proxy lan-dns-udp "udp:${HOST_LAN_IP}:53" udp:127.0.0.1:53
 # Narrow, explicit exception: ingress -> cicd-trusted on 443 only. This is
 # the one seam in the whole zone model that lets LAN traffic reach an
 # internal zone, and it's scoped to exactly the one port/target needed.
-# (No equivalent rule needed for DNS: mgmt-acl already allows every zone in
-# config/networks/zones.env — including ingress — to reach dns01 on 53.)
+# (No equivalent rule needed for DNS or DefectDojo: mgmt-acl already allows
+# every zone in config/networks/zones.env — including ingress — to reach
+# dns01 on 53 and defectdojo on 8443.)
 log "adding ACL exception: ingress zone -> cicd-trusted:443"
 if ! incus network acl show cicd-trusted-acl | grep -q "ingress zone -> registry"; then
     incus network acl rule add cicd-trusted-acl ingress \
@@ -166,4 +191,4 @@ if ! incus network acl show cicd-trusted-acl | grep -q "ingress zone -> registry
         description="ingress zone -> registry"
 fi
 
-log "done. https://registry.${DOMAIN} and DNS for ${DOMAIN} both reachable from the LAN via this host's IP."
+log "done. https://registry.${DOMAIN}, https://defectdojo.${DOMAIN} (both on 443, routed by SNI), and DNS for ${DOMAIN} all reachable from the LAN via this host's IP."

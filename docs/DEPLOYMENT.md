@@ -25,17 +25,22 @@ host, a VM, whatever `config/` currently points at (see
   vendor content before it's allowed to reach this same registry.
 - An `ingress` container: the only thing in this architecture with a foot on
   the physical LAN, running two small single-purpose services. nginx does
-  plain TCP passthrough for 443 (no TLS termination — clients see the real
-  backend's cert unchanged), fronting the registry via one narrow, explicit
-  ACL exception on `cicd-trusted-acl` (ingress zone → port 443 only) — no
-  other zone gained any new reachability from this. A local `dnsmasq`
-  answers DNS for the LAN: hosts listed in `config/dns/lan-exposed.env`
-  (just `registry` today) resolve to the host's own LAN address instead of
-  their true internal IP, since that's the only address a LAN client can
-  actually reach; everything else forwards through to `dns01` and gets the
-  real answer. Both services reach the LAN via Incus proxy devices that
-  make the host's physical interface forward ports 443 and 53 into this
-  one container.
+  plain TCP passthrough on a single port 443 (no TLS termination — clients
+  see each backend's real cert unchanged), routing to one of several
+  backends by SNI hostname (`ssl_preread`, which inspects the TLS
+  ClientHello without terminating the handshake) — `registry.<domain>` and
+  `defectdojo.<domain>` today, each its own `upstream {}` block, one shared
+  host port instead of one port per exposed service. Reaching `registry`
+  needs one narrow, explicit ACL exception on `cicd-trusted-acl` (ingress
+  zone → port 443 only); reaching `defectdojo` needs no new exception at
+  all, since `mgmt-acl` already allows every zone — including ingress — to
+  reach port 8443. A local `dnsmasq` answers DNS for the LAN: hosts listed
+  in `config/dns/lan-exposed.env` (`registry`, `defectdojo`) resolve to the
+  host's own LAN address instead of their true internal IP, since that's
+  the only address a LAN client can actually reach; everything else
+  forwards through to `dns01` and gets the real answer. Both services reach
+  the LAN via Incus proxy devices that make the host's physical interface
+  forward ports 443 and 53 into this one container.
 - A CI runner (`runner`) in `cicd-trusted`: an ephemeral GitHub Actions
   self-hosted runner — registers, runs exactly one job, deregisters, and a
   systemd unit immediately repeats the cycle for a fresh runner. No static
@@ -146,8 +151,13 @@ incus exec iso-test -- curl -sk -m 5 -o /dev/null -w '%{http_code}\n' https://re
 incus delete iso-test --force
 
 # Ingress — from a machine on the LAN (not the NUC itself):
-curl -sk -o /dev/null -w '%{http_code}\n' https://<nuc-lan-ip>/api/v2.0/systeminfo   # expect: 200
+curl -sk --resolve registry.<domain>:443:<nuc-lan-ip> https://registry.<domain>/api/v2.0/systeminfo    # expect: 200, Harbor
+curl -sk --resolve defectdojo.<domain>:443:<nuc-lan-ip> https://defectdojo.<domain>/login | grep -o DefectDojo  # expect: 200, DefectDojo
+# both share the same LAN IP and port 443 — nginx's ssl_preread routes by
+# SNI hostname, so which backend answers depends on the requested name, not
+# a different port per service.
 dig @<nuc-lan-ip> registry.<domain> +short         # expect: the NUC's LAN IP, not registry's internal IP
+dig @<nuc-lan-ip> defectdojo.<domain> +short       # expect: the NUC's LAN IP, not defectdojo's internal IP
 dig @<nuc-lan-ip> ca.<domain> +short               # expect: ca's real internal IP (not LAN-exposed)
 dig @<nuc-lan-ip> www.ubuntu.com +short            # expect: external IPs (forwarding works)
 ```
@@ -349,10 +359,14 @@ outside. Moving the proxy device to a separate, minimal `ingress` container
 and adding one explicit ACL rule for it to reach the registry keeps that
 exposure on a small, single-purpose component instead: if `ingress` is ever
 compromised, it's a plain nginx TCP proxy holding no credentials and no
-data, not the registry itself. Exposing a second service later means one
-more `server {}` block in `ingress`'s nginx config plus one more narrow ACL
-rule on that service's zone — never a change to how `ingress` itself is
-reached.
+data, not the registry itself. Exposing a second service (DefectDojo)
+later confirmed the design holds up: it needed one more `map` entry + one
+more `upstream {}` block in `ingress`'s nginx config (routing by SNI
+hostname on the same shared port 443, via `ssl_preread` — see the
+`ingress` bullet in "What gets deployed" above) and, in this case, not even
+a new ACL rule, since `mgmt-acl` already allowed every zone to reach
+DefectDojo's port. Never a change to how `ingress` itself is reached from
+the LAN.
 
 ## Note on DefectDojo's docker-compose.yml gaps
 
@@ -428,6 +442,35 @@ content-type. The scan report is pulled from each container via
 `incus file pull` into a `mktemp`-generated path with no suffix, and the
 first real import attempt failed with `File extension "..." is not
 allowed`. Fixed by generating the local temp file with `mktemp --suffix=.json`.
+
+## Note on routing multiple services through one port, not one port each
+
+DefectDojo was first exposed on its own host port (`8443`, matching the port
+it listens on internally) — the fastest way to get it reachable, but it
+meant every future exposed service would claim another port, and a client
+had to know which port belongs to which service. Since `ingress` already
+exists specifically to be *the* chokepoint for LAN-facing traffic, a second
+port per service undermines that: the point of a single ingress point is
+one address surface, not a growing list of ports to remember.
+
+Fixed by routing on **SNI** instead: nginx's `ssl_preread` module inspects
+the hostname from the TLS ClientHello *before* any decryption or
+termination happens, so `stream { map $ssl_preread_server_name $backend
+{...} }` can send `registry.<domain>` and `defectdojo.<domain>` to
+different `upstream {}` blocks while both still arrive on the same port
+443 — clients still see each backend's real certificate unchanged, nothing
+is decrypted or re-encrypted by `ingress` itself. The tradeoff: `ingress`
+now needs to know each backend's real hostname (previously it never looked
+at TLS content at all), and any client without SNI support falls through
+to the `default` map entry rather than getting an error — `default` is set
+to `registry` here, but pick whichever backend makes sense as the fallback
+if adding more entries.
+
+Confirmed this doesn't require any extra package: Ubuntu's
+`libnginx-mod-stream` bundles `ssl_preread` support directly (`nginx -V`
+shows `--with-stream_ssl_preread_module` compiled into the same dynamic
+module as base `stream`) — there's no separate
+`libnginx-mod-stream-ssl-preread` package to install.
 
 ## What's next
 
