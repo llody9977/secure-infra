@@ -34,6 +34,20 @@ else
     log "default profile has no eth0 device (already removed or never created)"
 fi
 
+# Ubuntu 26.04's AppArmor + LXC combination denies signal delivery between a
+# confined container's systemd and its own children (systemd-udevd,
+# systemd-networkd, ...), which hangs boot indefinitely — confirmed on both
+# nested (Multipass) and bare-metal deployments, so this isn't an edge case,
+# it affects every container. Applied once here at the default-profile level
+# so every container created afterward (dns01, test containers, future
+# services) inherits it without needing its own override.
+if [ "$(incus profile get default raw.lxc 2>/dev/null)" != "lxc.apparmor.profile=unconfined" ]; then
+    incus profile set default raw.lxc "lxc.apparmor.profile=unconfined"
+    log "set default profile raw.lxc to unconfine AppArmor (works around Ubuntu 26.04 LXC/AppArmor signal-mediation bug)"
+else
+    log "default profile already has the AppArmor unconfine workaround"
+fi
+
 # When invoked via sudo, $USER resolves to root — use the invoking user instead.
 TARGET_USER="${SUDO_USER:-$USER}"
 if ! id -nG "$TARGET_USER" | grep -qw incus-admin; then

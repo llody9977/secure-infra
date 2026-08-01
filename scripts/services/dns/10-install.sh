@@ -107,11 +107,6 @@ else
     log "creating container '$DNS_CONTAINER' on network '$DNS_ZONE' at $DNS_ADDRESS"
     incus init "$IMAGE" "$DNS_CONTAINER" --network "$DNS_ZONE"
     incus config device set "$DNS_CONTAINER" eth0 ipv4.address="$DNS_ADDRESS"
-    # Nested LXC-in-VM environments (e.g. Multipass on Apple Silicon) hit a
-    # known AppArmor signal-mediation bug that hangs systemd boot inside the
-    # container. Harmless on bare metal; only bypasses AppArmor confinement
-    # for this one container, not host-wide.
-    incus config set "$DNS_CONTAINER" raw.lxc "lxc.apparmor.profile=unconfined"
     incus start "$DNS_CONTAINER"
 fi
 

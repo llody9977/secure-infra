@@ -68,22 +68,29 @@ incus delete test-client --force
 (`<dns01-address>` and `<domain>` come from your `config/` — see
 CONFIGURATION.md for how they're derived.)
 
-## Note on `dns01`'s AppArmor setting
+## Note on the AppArmor default-profile setting
 
-`dns/10-install.sh` sets `raw.lxc: lxc.apparmor.profile=unconfined` on the
-`dns01` container before starting it. This was required to work around an
-AppArmor signal-mediation bug specific to running LXC containers nested
-inside another VM (encountered during development, in a local test
-environment) — it may not be necessary on bare metal. It's scoped to this
-one container only, not host-wide, so it's safe to leave as-is. If you want
-tighter confinement, try removing that line and confirm `dns01` starts
-cleanly without it; add it back if `systemctl is-system-running` inside the
-container never leaves `starting`.
+`incus/10-install.sh` sets `raw.lxc: lxc.apparmor.profile=unconfined` on the
+`default` Incus profile, so every container inherits it. This works around
+an AppArmor signal-mediation bug in Ubuntu 26.04's LXC/AppArmor combination
+that denies signal delivery between a confined container's systemd and its
+own children (systemd-udevd, systemd-networkd, ...), hanging boot
+indefinitely. **This was confirmed on both a nested test VM and bare-metal
+hardware** — it isn't a nesting artifact, it affects any container on this
+distro/kernel combination. Without it, containers either hang on
+create/start or come up with no network at all (systemd-networkd stuck in
+`activating`).
 
-If any container hangs on create/start for the same reason: `sudo dmesg |
-grep -i apparmor | grep DENIED` confirms it, and `sudo systemctl restart
-incus` followed by a retry is the first thing to try before touching
-AppArmor settings.
+It's applied at the profile level (not host-wide AppArmor disablement) —
+containers are unconfined from AppArmor specifically, other host AppArmor
+policy is untouched. If you want to test whether a future Ubuntu point
+release has fixed the underlying bug, `incus profile unset default raw.lxc`
+and confirm a fresh container reaches `systemctl is-system-running` ==
+`running` before relying on it in production.
+
+If any container still hangs on create/start: `sudo dmesg | grep -i
+apparmor | grep DENIED` confirms the symptom, and `sudo systemctl restart
+incus` followed by a retry is the first thing to try.
 
 ## What's next
 
