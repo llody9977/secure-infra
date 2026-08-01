@@ -58,7 +58,11 @@ host, a VM, whatever `config/` currently points at (see
   rather than in `app-internal` (which is reserved for actual application
   workloads). Deployed via DefectDojo's own documented docker-compose
   method, pinned to a specific git tag *and* verified against the exact
-  commit it resolves to. All secrets (Django secret key, credential
+  commit it resolves to, built on its Alpine variant
+  (`DEFECTDOJO_OS=alpine` in `config/defectdojo.env`) rather than the
+  Debian default — see "Note on reducing the actual OS vulnerability
+  surface" below for why, and the real reduction it measured (42% fewer
+  active findings). All secrets (Django secret key, credential
   encryption key, DB password, admin password) are freshly generated on
   install, never the weak defaults shipped in DefectDojo's own compose
   file — see "Note on DefectDojo's docker-compose.yml gaps" below for two
@@ -630,6 +634,64 @@ them. Redid the risk acceptances against the finding IDs that survived in
 the current (surviving) test after cleanup. Lesson for next time: clean up
 orphaned tests *before* building any risk acceptances or other findings-
 level annotations on top of the current data, not after.
+
+## Note on reducing the actual OS vulnerability surface, not just filtering scan noise
+
+Given a choice between suppressing/whitelisting OS-layer findings and
+actually having fewer of them, this repo prefers the latter — OS
+vulnerabilities are real regardless of how a scan reports them.
+DefectDojo's own upstream project ships a ready-made Alpine variant of its
+Django/celery services (`Dockerfile.django-alpine`, alongside the
+`Dockerfile.django-debian` default) — switched via a single build arg,
+`DEFECTDOJO_OS="alpine"` in `config/defectdojo.env`, no fork or custom
+Dockerfile needed. Alpine's musl-based, deliberately minimal package set
+has a dramatically smaller OS-layer CVE count than Debian by design.
+
+Applying this to an already-running instance is a **build-time** change,
+not a data change: rebuilt just the `uwsgi`/`celerybeat`/`celeryworker`/
+`initializer` images (`docker compose build`) and recreated those
+containers (`docker compose up -d`, no `-v`, no `down` first) — `postgres`
+and `valkey` were never touched, so every finding, risk acceptance, and
+enrichment survived intact. Confirmed the switch actually took
+(`docker exec ... cat /etc/os-release` inside the rebuilt `uwsgi`
+container showed Alpine 3.23), and confirmed existing data survived (same
+admin password still authenticates).
+
+**A rebuild without cleanup can make Trivy's findings go up, not down** —
+hit this directly: right after the alpine switch, `defectdojo`'s scan
+initially reported *more* findings than before, not fewer. Docker's
+containerd storage keeps a rebuilt image's *previous* layers around as
+unreferenced build cache/dangling images until pruned; a `trivy fs` scan at
+the Incus-container OS level sees those stale layers sitting on disk the
+same as live ones, so the rebuild had briefly *added* a second, stale
+`python:3.14-slim-trixie`-based layer set on top of the new Alpine one
+instead of replacing it. `docker builder prune -af && docker image prune
+-af` reclaimed 5.2GB and dropped `defectdojo`'s active finding count from
+267 to 144 — `defectdojo/10-install.sh` now runs both prune commands
+immediately after every `docker compose build`, so this doesn't recur on
+future rebuilds.
+
+**Net result, verified via real active-finding counts through the API (not
+the scan script's own reported total, which turned out to reflect a
+cumulative lifetime count across re-imports, not current active count —
+worth knowing if you're comparing numbers yourself):** `defectdojo` went
+from 250 to 144 active findings, a 42% reduction, from the base-image
+switch alone.
+
+**This doesn't generalize to every service in this repo.** Checked before
+assuming it would: Harbor's own `docker-compose.yml` (`registry`) already
+pins every component to `goharbor/*-photon` images — Photon OS, VMware's
+own minimal container-focused distro, already comparable in spirit to
+Alpine, and not a flag Harbor exposes for us to swap (would mean forking
+Harbor's build from source, a materially bigger maintenance burden than a
+one-line config change). The CI runner (`runner`) isn't containerized at
+all — `actions/runner` is a native binary running directly on the Incus
+container's own Ubuntu OS, not inside Docker, so there's no image base to
+switch there either; its own OS-layer surface is the Incus container's
+Ubuntu 26.04 itself, the same as `dns01` and `ingress`. Reducing that
+surface further would mean switching the underlying Incus base image
+repo-wide — a much larger change (every install script assumes
+`apt`/Ubuntu) than this one.
 
 ## Note on routing multiple services through one port, not one port each
 
