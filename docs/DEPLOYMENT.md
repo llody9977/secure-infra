@@ -74,6 +74,21 @@ host, a VM, whatever `config/` currently points at (see
   duplicate engagements. Runs from the NUC host itself — see "Note on the
   scanning pipeline's mgmt ACL exception" below for why that needed a new
   ACL rule, not just existing reachability.
+- Residual-risk enrichment (`scripts/services/scanning/30-enrich-findings.sh`,
+  run after `20-scan-and-import.sh`): raw CVE severity alone doesn't say
+  what's actually worth acting on first, so every finding gets three more
+  independently-verified signals layered in — EPSS score/percentile
+  (FIRST.org's probability of real-world exploitation in the next 30 days),
+  CISA KEV status and known-ransomware use (from CISA's own authoritative
+  catalog), and a best-effort reachability tag (is the vulnerable package
+  actually loaded by a running process right now, not just sitting
+  installed on disk). Each scanned asset (DefectDojo Product) also gets a
+  business criticality rating and role/zone tags/metadata from
+  `config/scanning.env`'s `ASSET_METADATA`, so a finding can be judged in
+  the context of what the component actually is. See "Note on residual-risk
+  enrichment" below for exactly how each signal is sourced and its real
+  limits — reachability in particular is a coarse proxy, not true
+  code-level reachability.
 
 ## Prerequisites on the target host
 
@@ -107,6 +122,7 @@ sudo ./incus/10-install.sh
 ./defectdojo/10-install.sh
 ./scanning/10-install-trivy.sh
 ./scanning/20-scan-and-import.sh
+./scanning/30-enrich-findings.sh
 ```
 
 All of these are idempotent — re-running them after editing `config/` picks
@@ -208,6 +224,16 @@ TOKEN=$(curl -sk -X POST https://<defectdojo-address>:8443/api/v2/api-token-auth
     | grep -oP '"token":"\K[^"]*')
 curl -sk https://<defectdojo-address>:8443/api/v2/findings/?product_name=defectdojo\&limit=5 \
     -H "Authorization: Token $TOKEN"   # expect real CVE titles, not an empty result set
+
+# Residual-risk enrichment: run it, then confirm the native fields it
+# populates actually changed from their post-import defaults (null/false)
+./scanning/30-enrich-findings.sh
+curl -sk "https://<defectdojo-address>:8443/api/v2/findings/1/" -H "Authorization: Token $TOKEN" \
+    | python3 -c "import json,sys; f=json.load(sys.stdin); print({k:f[k] for k in ('epss_score','epss_percentile','known_exploited','ransomware_used','tags')})"
+    # expect epss_score/epss_percentile no longer null, tags including "reachable" or "not-reachable"
+curl -sk "https://<defectdojo-address>:8443/api/v2/products/?limit=100" -H "Authorization: Token $TOKEN" \
+    | python3 -c "import json,sys; [print(p['name'], p['business_criticality'], p['tags']) for p in json.load(sys.stdin)['results']]"
+    # expect a criticality + role/zone tags on every product, not null/empty
 ```
 
 ## Setting up the CI runner's GitHub App
@@ -442,6 +468,90 @@ content-type. The scan report is pulled from each container via
 `incus file pull` into a `mktemp`-generated path with no suffix, and the
 first real import attempt failed with `File extension "..." is not
 allowed`. Fixed by generating the local temp file with `mktemp --suffix=.json`.
+
+## Note on residual-risk enrichment
+
+Raw CVE severity from Trivy alone is a poor prioritization signal on its
+own — plenty of "Critical" CVEs are never exploited in practice, and
+plenty of "Medium" ones are under active mass exploitation.
+`30-enrich-findings.sh` layers in the actual industry-standard signals for
+judging which findings matter *right now*, all sourced from authoritative
+feeds, not invented locally:
+
+- **EPSS score + percentile** (FIRST.org's Exploit Prediction Scoring
+  System) — the modeled probability a CVE will be exploited in the next 30
+  days, refreshed daily. Pulled from FIRST.org's bulk CSV
+  (`epss.cyentia.com/epss_scores-current.csv.gz`), matched by CVE ID.
+  DefectDojo's Finding model already has native `epss_score`/
+  `epss_percentile` fields (confirmed by reading the live instance's API
+  response for a finding before writing any code — they existed, just
+  unpopulated, since nothing had ever set them) — no schema change needed,
+  just filling in fields that were already there.
+- **CISA KEV status + known ransomware use** — CISA's Known Exploited
+  Vulnerabilities catalog is the authoritative "this is being actively
+  exploited in the wild, right now" list, and as of this catalog it also
+  flags which entries have documented ransomware campaign use
+  (`knownRansomwareCampaignUse`). Matched the same way, populating
+  DefectDojo's existing (also previously-unpopulated) `known_exploited`,
+  `kev_date`, and `ransomware_used` fields. Verified this isn't silently
+  broken by cross-checking directly: of the ~100 distinct CVEs across
+  every scanned component at the time this was built, **zero** overlap
+  with the ~1,656-entry KEV catalog — a real, confirmed result (KEV skews
+  toward actively-targeted network/VPN/enterprise software, not generic
+  base-OS packages on a freshly-provisioned container), not a matching
+  bug silently reporting nothing.
+- **Reachability (best-effort, real limits)** — Trivy's filesystem scan
+  can't tell you whether a vulnerable package's code is ever actually
+  invoked; that needs source-level call-graph analysis per language and
+  doesn't apply at all to an OS-package `trivy fs` scan. What's actually
+  implemented is a narrower, honest proxy:
+  `detect-reachable-packages.sh` walks every running process's `/proc/*/maps`
+  and `exe` symlink inside the container at scan time, resolves each loaded
+  file back to the package that owns it (`dpkg -S`), and tags each finding
+  `reachable` or `not-reachable` depending on whether *its* package appears
+  in that loaded set. This answers "is this package's code loaded into a
+  process running right now" — not "can an attacker reach the vulnerable
+  code path," and not even "could this binary be invoked on demand." A
+  case found while validating this: `bsdutils`'s `CVE-2026-27456` (a SUID
+  `mount` TOCTOU bug) is tagged `not-reachable` on `dns01`, because
+  `bsdutils` and `util-linux` are separate Debian binary packages built
+  from the same source, and only `util-linux`'s binaries happened to be
+  loaded at scan time — the `mount` SUID binary itself is real,
+  installed, and invokable on demand any time, it's just not a
+  *continuously running* process to be caught by this check. **Treat
+  `not-reachable` as "not observed running," never as "safe to ignore"**
+  — it's one weak signal among several, not a verdict.
+- **Asset criticality + role/zone metadata** — each scanned component
+  (DefectDojo Product) gets a `business_criticality` rating (DefectDojo's
+  own native field/choices: very high, high, medium, low, very low, none)
+  plus `role` and `zone` as both a tag and structured `DojoMeta` key/value
+  metadata, sourced from `config/scanning.env`'s `ASSET_METADATA`. This is
+  what lets the same CVE be judged differently depending on what actually
+  has it — e.g. a Critical finding on `registry` (the CI/CD supply-chain
+  gate, rated `high`) is a different story than the identical finding on
+  `ingress` (rated `medium` — a credential-less TCP proxy by design, see
+  "Note on why there's a dedicated ingress zone" above).
+
+None of this needed a DefectDojo schema change or plugin — every field
+used (`epss_score`, `epss_percentile`, `known_exploited`, `ransomware_used`,
+`kev_date`, `business_criticality`, `tags`, `DojoMeta`) already existed in
+this pinned version, confirmed by reading a real finding/product's full API
+response before writing any enrichment code, not assumed from documentation
+or an older version's behavior.
+
+One real bug hit while building this: DojoMeta's validation
+(`clean()`, "Metadata entries need either a product, endpoint, location or
+a finding") is checked against the *submitted* PATCH fields, not the
+existing instance merged with the patch — so updating an existing metadata
+entry's `value` alone (without resending its `product` FK) failed with a
+400, even though the entry unambiguously already belonged to a product.
+Fixed by always resending the FK alongside `value` on updates.
+
+Re-run `scanning/30-enrich-findings.sh` any time after
+`20-scan-and-import.sh` — EPSS and KEV data change daily, so this isn't a
+one-time step, and it's fully idempotent (re-fetches live threat-intel data
+and overwrites the previous enrichment, doesn't duplicate tags or metadata
+entries).
 
 ## Note on routing multiple services through one port, not one port each
 

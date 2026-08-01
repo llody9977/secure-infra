@@ -6,8 +6,9 @@ app), each realized as an Incus-managed network with default-deny ACLs, plus
 the services that live inside them — DNS, a single Harbor registry, LAN
 ingress, an ephemeral GitHub Actions runner, DefectDojo as the
 vulnerability/inventory oversight SSOT, and Trivy filesystem scanning across
-every deployed component today; CA/IdP/IGA and an ingestion runner follow
-the same pattern.
+every deployed component, enriched with EPSS/CISA-KEV/ransomware signal and
+asset criticality for residual-risk prioritization, today; CA/IdP/IGA and an
+ingestion runner follow the same pattern.
 
 This repo is written to be **portable**: domain, subnets, and the per-host
 service catalog are all config, not hardcoded in scripts. Point it at a
@@ -42,8 +43,11 @@ scripts/
     defectdojo/
       10-install.sh         # stand up DefectDojo (docker-compose) in mgmt, the scan-results SSOT
     scanning/
-      10-install-trivy.sh   # install Trivy inside every scanned container
-      20-scan-and-import.sh # trivy fs scan each container, import results into DefectDojo
+      10-install-trivy.sh          # install Trivy inside every scanned container
+      20-scan-and-import.sh        # trivy fs scan each container, import results into DefectDojo
+      30-enrich-findings.sh        # layer in EPSS/KEV/ransomware/reachability + asset criticality
+      detect-reachable-packages.sh # pushed into each container by 30-*; best-effort reachability signal
+      enrich_findings.py           # stdlib-only EPSS/KEV matching + DefectDojo API enrichment
 docs/
   CONFIGURATION.md          # every configurable value, what it controls, how to retarget
   DEPLOYMENT.md             # how to run this against a host
