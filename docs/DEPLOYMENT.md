@@ -36,6 +36,17 @@ host, a VM, whatever `config/` currently points at (see
   real answer. Both services reach the LAN via Incus proxy devices that
   make the host's physical interface forward ports 443 and 53 into this
   one container.
+- A CI runner (`runner`) in `cicd-trusted`: an ephemeral GitHub Actions
+  self-hosted runner — registers, runs exactly one job, deregisters, and a
+  systemd unit immediately repeats the cycle for a fresh runner. No static
+  registration token or PAT is stored anywhere: `runner-cycle.sh` mints a
+  short-lived registration token on demand by authenticating as a GitHub
+  App (signs its own JWT with `openssl`, exchanges it for an installation
+  token, then for the registration token). The App's private key lives
+  only on the runner container (`/home/gha/app-private-key.pem`, 600, owned
+  by the dedicated `gha` user — never root, never git). Runs Docker for job
+  workloads, trusting the registry's cert the same way the registry
+  container trusts its own.
 
 ## Prerequisites on the target host
 
@@ -59,6 +70,12 @@ sudo ./incus/10-install.sh
 ./dns/10-install.sh
 ./registry/10-install.sh
 ./ingress/10-install.sh   # only if you want the registry reachable from the LAN
+
+# Runner: create the GitHub App first (see "Setting up the CI runner's
+# GitHub App" below), then copy its private key onto this host before
+# running the script:
+#   scp ~/Downloads/<app-name>.*.private-key.pem <this-host>:secure-pipeline-runner-key.pem
+./runner/10-install.sh
 ```
 
 All of these are idempotent — re-running them after editing `config/` picks
@@ -129,6 +146,47 @@ sudo killall -HUP mDNSResponder      # or killall -9 if -HUP doesn't clear it
 
 (`<dns01-address>` and `<domain>` come from your `config/` — see
 CONFIGURATION.md for how they're derived.)
+
+```bash
+# Runner
+incus list                       # runner should be RUNNING
+incus exec runner -- journalctl -u gha-runner --no-pager -n 30   # look for "Listening for Jobs"
+gh api /repos/<owner>/<repo>/actions/runners --jq '.runners[] | {name, status, busy}'  # expect: status "online"
+```
+
+## Setting up the CI runner's GitHub App
+
+`runner/10-install.sh` needs a GitHub App to mint its own registration
+tokens — there's no static PAT anywhere. The App itself has to be created
+once, by hand, through GitHub's UI (private key generation isn't scriptable):
+
+1. https://github.com/settings/apps/new — name it anything unique, set
+   **Homepage URL** to the repo, uncheck **Webhook → Active** (not used).
+2. **Repository permissions** — exactly these three, nothing else:
+   - **Administration:** Read and write *(mints runner registration tokens)*
+   - **Actions:** Read and write *(workflow runs/status)*
+   - **Contents:** Read-only *(checkout)*
+3. **Where can this be installed:** "Only on this account".
+4. Create the App, then **Generate a private key** (downloads a `.pem` —
+   keep it out of git, always).
+5. **Install App** → "Only select repositories" → pick *only* the repo this
+   runner serves. Note the **App ID** (on the App's settings page) and the
+   **Installation ID** (the number in the URL once installed, e.g.
+   `github.com/settings/installations/<id>`).
+6. Put `GITHUB_APP_ID` and `GITHUB_APP_INSTALLATION_ID` in
+   `config/runner.env`, copy the private key onto the target host as
+   `secure-pipeline-runner-key.pem` in the deploying user's home directory,
+   then run `runner/10-install.sh` — it pushes the key into the container,
+   chmods it 600, deletes the host-side copy, and never touches it again
+   except to read it for signing.
+
+**Personal-account limitation, worth knowing before scaling this up:**
+self-hosted runners on a personal GitHub account (not an organization) are
+registered per-repository — there's no shared runner-group concept the way
+organizations have. This runner only serves the one repo it's installed
+against. If reusable workflows here need to run from *other* repos you own,
+each would need its own runner registration (or the account would need to
+become an organization to share one runner pool via runner groups).
 
 ## Note on the AppArmor default-profile setting
 
@@ -252,11 +310,15 @@ reached.
 
 ## What's next
 
-Zones, DNS, registry, and LAN ingress are all running. Next: a GitHub
-Actions self-hosted runner (containerized, ephemeral, placed in
-`cicd-trusted`), an ingestion runner in `cicd-quarantine` for external
-vendor content, and CA/IdP/IGA containers in `mgmt` alongside `dns01`. Each
-follows the same pattern — add its host(s) to `config/dns/hosts.env`, write
+Zones, DNS, registry, LAN ingress, and the CI runner are all running. Next:
+an ingestion runner in `cicd-quarantine` for external vendor content, and
+CA/IdP/IGA containers in `mgmt` alongside `dns01`. Each follows the same
+pattern — add its host(s) to `config/dns/hosts.env`, write
 `scripts/services/<name>/10-install.sh` sourcing `config/common.env` +
 `config/networks/zones.env` + `config/dns/hosts.env` the same way the
 existing service scripts do.
+
+The reusable scan workflows themselves live in the `secure-pipeline` repo
+this runner serves, not here — see that repo for the actual pipeline
+templates (vendor image scan, internal app scan, internal build image
+scan, etc.), each callable via `workflow_call` from other repos.
