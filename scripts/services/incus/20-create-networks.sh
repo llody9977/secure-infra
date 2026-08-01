@@ -7,7 +7,20 @@ set -euo pipefail
 exec </dev/null   # never block on stdin — some remote-exec transports don't inherit /dev/null reliably
 cd "$(dirname "${BASH_SOURCE[0]}")"
 source ../lib.sh
+source ../../../config/common.env
 source ../../../config/networks/zones.env
+source ../../../config/dns/hosts.env
+
+# Every zone's own dnsmasq forwards $DOMAIN queries to dns01 specifically,
+# while still handling DHCP/other-domain resolution itself — this is what
+# makes plain "dig registry.$DOMAIN" work from any container's default
+# resolver, not just explicit "dig @<dns01-ip>" queries. dns01 doesn't need
+# to exist yet; this is computed from config, not queried live.
+dns_entry="$(host_entry_for dns01)"
+dns_zone_name="${dns_entry%%:*}"
+dns_octet="${dns_entry#*:}"
+dns_cidr="$(zone_cidr_for "$dns_zone_name")"
+dns_address="$(host_ip "$dns_cidr" "$dns_octet")"
 
 for entry in $ZONES; do
     zone="${entry%%:*}"
@@ -35,6 +48,7 @@ for entry in $ZONES; do
     incus network set "$zone" security.acls="$acl"
     incus network set "$zone" security.acls.default.ingress.action=drop
     incus network set "$zone" security.acls.default.egress.action=allow
+    incus network set "$zone" raw.dnsmasq "server=/${DOMAIN}/${dns_address}"
 done
 
 # Explicit allow: DNS (udp+tcp/53) reachable by every zone, into mgmt only.
@@ -42,12 +56,12 @@ done
 # shared supernet — works even if zones don't share a common /8.
 all_cidrs="$(all_zone_cidrs | paste -sd, -)"
 mgmt_acl="mgmt-acl"
-if ! incus network acl rule list "$mgmt_acl" 2>/dev/null | grep -q "DNS from all zones (udp)"; then
+if ! incus network acl show "$mgmt_acl" | grep -q "DNS from all zones (udp)"; then
     incus network acl rule add "$mgmt_acl" ingress \
         action=allow protocol=udp destination_port=53 source="$all_cidrs" \
         description="DNS from all zones (udp)"
 fi
-if ! incus network acl rule list "$mgmt_acl" 2>/dev/null | grep -q "DNS from all zones (tcp)"; then
+if ! incus network acl show "$mgmt_acl" | grep -q "DNS from all zones (tcp)"; then
     incus network acl rule add "$mgmt_acl" ingress \
         action=allow protocol=tcp destination_port=53 source="$all_cidrs" \
         description="DNS from all zones (tcp)"

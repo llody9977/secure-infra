@@ -16,6 +16,13 @@ host, a VM, whatever `config/` currently points at (see
   places it in, serving the domain from `config/common.env` — config
   generated fresh from `config/*` on every run, not committed as a static
   per-domain file.
+- A single Harbor registry (`registry`, with Trivy scanning) in
+  `cicd-trusted`, project `trusted` with an immutable-tag rule. This is the
+  only registry in the architecture — nothing is pushed here until it's
+  already passed the CI gate (build → scan → push, never push → promote),
+  so presence in the registry means approved. The `cicd-quarantine` zone is
+  reserved for a future ingestion runner that pulls and scans *external*
+  vendor content before it's allowed to reach this same registry.
 
 ## Prerequisites on the target host
 
@@ -37,11 +44,12 @@ sudo ./incus/10-install.sh
 
 ./incus/20-create-networks.sh
 ./dns/10-install.sh
+./registry/10-install.sh
 ```
 
-Both `incus/20-create-networks.sh` and `dns/10-install.sh` are idempotent —
-re-running them after editing `config/` picks up the change (new zone, new
-host, different domain) without erroring on things that already exist.
+All of these are idempotent — re-running them after editing `config/` picks
+up the change (new zone, new host, different domain) without erroring on
+things that already exist.
 
 ## Verification
 
@@ -63,6 +71,22 @@ incus exec test-client -- bash -c 'apt-get update -qq && apt-get install -y -qq 
 incus exec test-client -- dig @<dns01-address> ca.<domain> +short
 incus exec test-client -- dig @<dns01-address> www.ubuntu.com +short  # external forwarding
 incus delete test-client --force
+
+# Registry
+incus list                       # registry should be RUNNING
+incus exec registry -- docker ps --format 'table {{.Names}}\t{{.Status}}'  # all 10 containers healthy
+PW=$(incus exec registry -- cat /root/harbor-admin-password)
+incus exec registry -- curl -sk -u "admin:$PW" https://registry.<domain>/api/v2.0/systeminfo
+
+# From another zone: DNS should resolve registry.<domain> (port 53 is
+# explicitly allowed), but the actual HTTPS connection must fail — proves
+# the default-deny ACL is still blocking everything except the one rule
+# that exists on purpose.
+incus launch images:ubuntu/26.04 iso-test --network app-internal
+sleep 12
+incus exec iso-test -- getent hosts registry.<domain>              # resolves
+incus exec iso-test -- curl -sk -m 5 -o /dev/null -w '%{http_code}\n' https://registry.<domain>/api/v2.0/systeminfo  # expect: 000 (blocked)
+incus delete iso-test --force
 ```
 
 (`<dns01-address>` and `<domain>` come from your `config/` — see
@@ -92,12 +116,39 @@ If any container still hangs on create/start: `sudo dmesg | grep -i
 apparmor | grep DENIED` confirms the symptom, and `sudo systemctl restart
 incus` followed by a retry is the first thing to try.
 
+## Note on the registry's container settings
+
+`registry/10-install.sh` sets `security.nesting=true` **and**
+`security.privileged=true` on the `registry` container, because it runs
+Docker (Harbor ships as a Docker Compose stack). Confirmed on this NUC that
+`security.nesting` alone isn't sufficient: Docker's own AppArmor check reads
+`/sys/kernel/security/apparmor/profiles`, and those entries are owned by
+real host root — an unprivileged (UID-mapped) container's root can never
+satisfy that check no matter what nesting/profile settings are applied.
+`security.privileged` removes the UID mapping, which is the accepted
+tradeoff for running Docker inside an Incus/LXC container. Only containers
+that run Docker themselves need this (`registry`, later the CI `runner`) —
+not every container in this repo.
+
+Also confirmed: Docker's containerd-snapshotter image store does not
+reliably honor `/etc/docker/certs.d/<host>/ca.crt` for the push token
+exchange, even though `docker login` succeeds via that path. What actually
+works is installing the cert into the container's system-wide trust store
+(`/usr/local/share/ca-certificates/`, then `update-ca-certificates`,
+then restart docker) — `registry/10-install.sh` does this for the registry
+container itself. **Any other container that needs to push/pull over TLS
+(the future CI runner) needs the same treatment** — copy
+`/etc/harbor/ssl/registry.<domain>.crt` from the `registry` container
+(`incus file pull registry/etc/harbor/ssl/registry.<domain>.crt .`) and
+trust it the same way on the pushing container.
+
 ## What's next
 
-Once zones + DNS are running: a GitHub Actions self-hosted runner
-(containerized, ephemeral, placed in `cicd-trusted`), Harbor as the trusted
-registry plus the ingestion quarantine proxy, and CA/IdP/IGA containers in
-`mgmt` alongside `dns01`. Each follows the same pattern — add its host(s) to
-`config/dns/hosts.env`, write `scripts/services/<name>/10-install.sh`
-sourcing `config/common.env` + `config/networks/zones.env` +
-`config/dns/hosts.env` the same way `dns/10-install.sh` does.
+Once zones + DNS + registry are running: a GitHub Actions self-hosted
+runner (containerized, ephemeral, placed in `cicd-trusted`), an ingestion
+runner in `cicd-quarantine` for external vendor content, and CA/IdP/IGA
+containers in `mgmt` alongside `dns01`. Each follows the same pattern — add
+its host(s) to `config/dns/hosts.env`, write
+`scripts/services/<name>/10-install.sh` sourcing `config/common.env` +
+`config/networks/zones.env` + `config/dns/hosts.env` the same way
+`dns/10-install.sh` and `registry/10-install.sh` do.

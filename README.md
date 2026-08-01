@@ -3,8 +3,8 @@
 Infrastructure-as-code for a network-segmented CI/CD pipeline: isolated
 trust zones (management, CI/CD ingestion/trusted, internal app, external
 app), each realized as an Incus-managed network with default-deny ACLs, plus
-the services that live inside them (DNS today; CA/IdP/IGA, registry, and a
-CI runner follow the same pattern).
+the services that live inside them (DNS and a single Harbor registry today;
+CA/IdP/IGA and a CI runner follow the same pattern).
 
 This repo is written to be **portable**: domain, subnets, and the per-host
 service catalog are all config, not hardcoded in scripts. Point it at a
@@ -26,6 +26,8 @@ scripts/
       20-create-networks.sh # create the zone networks + default-deny ACLs
     dns/
       10-install.sh         # generate BIND9 config from config/*, stand up the DNS container
+    registry/
+      10-install.sh         # stand up the single Harbor registry (with Trivy) in cicd-trusted
 docs/
   CONFIGURATION.md          # every configurable value, what it controls, how to retarget
   DEPLOYMENT.md             # how to run this against a host
@@ -39,8 +41,8 @@ crosses a zone boundary unless an explicit allow rule exists. Today's zones:
 | Zone | Purpose |
 |---|---|
 | `mgmt` | Shared core services — DNS, and later CA, IdP, IGA |
-| `cicd-quarantine` | Untrusted-artifact ingestion (package/image proxy cache) |
-| `cicd-trusted` | Promoted artifacts — registry, build/promotion runners |
+| `cicd-quarantine` | Untrusted-artifact ingestion (external vendor image/package scanning, before it's allowed to reach the registry) |
+| `cicd-trusted` | The single Harbor registry (project `trusted`, immutable tags) and, later, the CI runner |
 | `app-internal` | Internal-only application tier (web/app/db) |
 | `app-external` | Public-facing application tier (web/app/db) |
 
