@@ -23,3 +23,54 @@ acl_exists() {
 container_exists() {
     incus info "$1" >/dev/null 2>&1
 }
+
+# --- zone/host address helpers (operate on $ZONES from config/networks/zones.env) ---
+
+# Look up a zone's network CIDR by name, e.g. zone_cidr_for mgmt -> 10.0.0.0/16
+zone_cidr_for() {
+    local zone="$1" entry
+    for entry in $ZONES; do
+        if [ "${entry%%:*}" = "$zone" ]; then
+            echo "${entry#*:}"
+            return 0
+        fi
+    done
+    echo "unknown zone '$zone' (not in config/networks/zones.env)" >&2
+    return 1
+}
+
+# network CIDR -> bridge gateway address, e.g. 10.0.0.0/16 -> 10.0.0.1/16
+zone_gateway() {
+    local cidr="$1" net prefix base
+    net="${cidr%/*}"; prefix="${cidr#*/}"; base="${net%.*}"
+    echo "${base}.1/${prefix}"
+}
+
+# network CIDR + host octet -> plain host IP, e.g. 10.0.0.0/16 + 53 -> 10.0.0.53
+host_ip() {
+    local cidr="$1" octet="$2" net base
+    net="${cidr%/*}"; base="${net%.*}"
+    echo "${base}.${octet}"
+}
+
+# every zone's network CIDR, one per line — used to build ACL/allow-list
+# sources without assuming they share a common supernet
+all_zone_cidrs() {
+    local entry
+    for entry in $ZONES; do
+        echo "${entry#*:}"
+    done
+}
+
+# Look up a host's "zone:octet" by hostname from $HOSTS (config/dns/hosts.env)
+host_entry_for() {
+    local name="$1" entry
+    for entry in $HOSTS; do
+        if [ "${entry%%:*}" = "$name" ]; then
+            echo "${entry#*:}"
+            return 0
+        fi
+    done
+    echo "unknown host '$name' (not in config/dns/hosts.env)" >&2
+    return 1
+}

@@ -11,7 +11,8 @@ source ../../../config/networks/zones.env
 
 for entry in $ZONES; do
     zone="${entry%%:*}"
-    gw="${entry##*:}"
+    cidr="${entry#*:}"
+    gw="$(zone_gateway "$cidr")"
 
     if network_exists "$zone"; then
         log "network '$zone' already exists, skipping create"
@@ -37,15 +38,18 @@ for entry in $ZONES; do
 done
 
 # Explicit allow: DNS (udp+tcp/53) reachable by every zone, into mgmt only.
+# Source list is every zone's actual CIDR (from zones.env), not an assumed
+# shared supernet — works even if zones don't share a common /8.
+all_cidrs="$(all_zone_cidrs | paste -sd, -)"
 mgmt_acl="mgmt-acl"
 if ! incus network acl rule list "$mgmt_acl" 2>/dev/null | grep -q "DNS from all zones (udp)"; then
     incus network acl rule add "$mgmt_acl" ingress \
-        action=allow protocol=udp destination_port=53 source=10.0.0.0/8 \
+        action=allow protocol=udp destination_port=53 source="$all_cidrs" \
         description="DNS from all zones (udp)"
 fi
 if ! incus network acl rule list "$mgmt_acl" 2>/dev/null | grep -q "DNS from all zones (tcp)"; then
     incus network acl rule add "$mgmt_acl" ingress \
-        action=allow protocol=tcp destination_port=53 source=10.0.0.0/8 \
+        action=allow protocol=tcp destination_port=53 source="$all_cidrs" \
         description="DNS from all zones (tcp)"
 fi
 
