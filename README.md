@@ -18,6 +18,7 @@ config/
   common.env              # domain, base OS image — the two globals every service needs
   networks/zones.env       # zone name -> network CIDR
   dns/hosts.env            # hostname -> zone + IP offset, for every service host
+  dns/lan-exposed.env      # hostnames that resolve to the LAN address (not internal IP) via ingress
 scripts/
   services/
     lib.sh                 # shared helpers (zone/host address math, existence checks)
@@ -29,7 +30,7 @@ scripts/
     registry/
       10-install.sh         # stand up the single Harbor registry (with Trivy) in cicd-trusted
     ingress/
-      10-install.sh         # the one LAN-facing container: TCP-passthrough proxy into internal zones
+      10-install.sh         # the one LAN-facing container: TCP passthrough (443) + local DNS override (53)
 docs/
   CONFIGURATION.md          # every configurable value, what it controls, how to retarget
   DEPLOYMENT.md             # how to run this against a host

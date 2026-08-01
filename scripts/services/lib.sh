@@ -85,3 +85,11 @@ resolve_host_ip() {
     cidr="$(zone_cidr_for "$zone")" || return 1
     host_ip "$cidr" "$octet"
 }
+
+# Best-effort detection of the host's own primary LAN-facing address — used
+# for split-horizon DNS answers and LAN-facing proxy device binds, both of
+# which need to bind/answer with an address actually reachable from outside
+# the Incus zones (not a zone bridge address, not 0.0.0.0).
+host_lan_ip() {
+    ip -4 route get 1.1.1.1 2>/dev/null | grep -oP 'src \K\S+'
+}

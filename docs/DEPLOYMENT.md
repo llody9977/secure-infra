@@ -24,12 +24,18 @@ host, a VM, whatever `config/` currently points at (see
   reserved for a future ingestion runner that pulls and scans *external*
   vendor content before it's allowed to reach this same registry.
 - An `ingress` container: the only thing in this architecture with a foot on
-  the physical LAN. It's a plain nginx TCP-passthrough proxy (no TLS
-  termination — clients see the real backend's cert unchanged), exposed via
-  an Incus proxy device that makes the *host's* physical interface forward
-  port 443 into this one container. It fronts the registry via one narrow,
-  explicit ACL exception on `cicd-trusted-acl` (ingress zone → port 443
-  only) — no other zone gained any new reachability from this.
+  the physical LAN, running two small single-purpose services. nginx does
+  plain TCP passthrough for 443 (no TLS termination — clients see the real
+  backend's cert unchanged), fronting the registry via one narrow, explicit
+  ACL exception on `cicd-trusted-acl` (ingress zone → port 443 only) — no
+  other zone gained any new reachability from this. A local `dnsmasq`
+  answers DNS for the LAN: hosts listed in `config/dns/lan-exposed.env`
+  (just `registry` today) resolve to the host's own LAN address instead of
+  their true internal IP, since that's the only address a LAN client can
+  actually reach; everything else forwards through to `dns01` and gets the
+  real answer. Both services reach the LAN via Incus proxy devices that
+  make the host's physical interface forward ports 443 and 53 into this
+  one container.
 
 ## Prerequisites on the target host
 
@@ -98,7 +104,8 @@ incus delete iso-test --force
 
 # Ingress — from a machine on the LAN (not the NUC itself):
 curl -sk -o /dev/null -w '%{http_code}\n' https://<nuc-lan-ip>/api/v2.0/systeminfo   # expect: 200
-dig @<nuc-lan-ip> registry.<domain> +short         # expect: registry's internal IP
+dig @<nuc-lan-ip> registry.<domain> +short         # expect: the NUC's LAN IP, not registry's internal IP
+dig @<nuc-lan-ip> ca.<domain> +short               # expect: ca's real internal IP (not LAN-exposed)
 dig @<nuc-lan-ip> www.ubuntu.com +short            # expect: external IPs (forwarding works)
 ```
 
@@ -108,6 +115,17 @@ LAN IP (in macOS: System Settings → Network → your interface → DNS, add th
 NUC's IP) — or set it as a conditional forwarder for just `<domain>` on
 your router/local resolver, if it supports that, so unrelated lookups don't
 route through the NUC.
+
+**macOS gotcha, confirmed while setting this up:** `dig`/`nslookup` bypass
+macOS's own resolver cache (`dscacheutil`/`mDNSResponder`), which is what
+Safari, Chrome, and even plain `curl` actually use via `getaddrinfo()`. If
+you change a DNS answer (e.g. after first setting this up, or after editing
+`lan-exposed.env`), `dig` sees the new answer immediately but the browser
+keeps using a stale cached one until you flush it:
+```bash
+sudo dscacheutil -flushcache
+sudo killall -HUP mDNSResponder      # or killall -9 if -HUP doesn't clear it
+```
 
 (`<dns01-address>` and `<domain>` come from your `config/` — see
 CONFIGURATION.md for how they're derived.)
@@ -162,29 +180,59 @@ container itself. **Any other container that needs to push/pull over TLS
 (`incus file pull registry/etc/harbor/ssl/registry.<domain>.crt .`) and
 trust it the same way on the pushing container.
 
+## Note on why DNS needed a local override, not just a proxy to dns01
+
+The first approach was simpler: nginx TCP/UDP-passthrough port 53 straight
+to `dns01`, same as the 443 registry passthrough. That's wrong for any host
+listed in `lan-exposed.env`, because `dns01` always answers with a host's
+*true internal IP* — correct for containers inside the zones, but
+unreachable from the LAN. A LAN client resolving `registry.<domain>` needs
+a *different* answer (the NUC's own LAN address) than a container in
+`app-internal` resolving the same name.
+
+The obvious fix — BIND views, split by client source address — was tried
+and confirmed **not to work**: `tcpdump` on the `mgmt` bridge showed queries
+relayed from `ingress` arriving at `dns01` with source `10.0.0.1` (the
+`mgmt` bridge's own gateway address), not `10.5.0.10` (the real `ingress`
+container). Incus's inter-zone NAT rewrites the source to the *destination*
+zone's own gateway IP when routing between bridges, and that rewrite
+happens before the packet reaches `named` — so BIND's view-matching can
+never see the real origin, and `match-clients` can't distinguish "a LAN
+client relayed through ingress" from anything else.
+
+The fix that actually works: override by query *name*, one hop earlier, in
+`ingress`'s own local `dnsmasq` — `address=/registry.<domain>/<lan-ip>` for
+each entry in `lan-exposed.env`, `server=/<domain>/<dns01-ip>` forwarding
+everything else in-domain to the real server, and `dns01` itself went back
+to a single flat zone (no views) since it no longer needs to know about
+"external" clients at all.
+
+One more consequence of this: `ingress`'s own nginx config uses `dns01` and
+`registry`'s *raw internal IPs*, computed from config at script run time —
+never a hostname lookup. If nginx resolved `registry.<domain>` itself, it
+would get the *override* answer (this same host's LAN IP, since nginx runs
+inside the `ingress` zone) and proxy to itself in a loop instead of the
+real backend.
+
 ## Note on the ingress container's port-53 binding
 
-`ingress/10-install.sh` proxies DNS (both TCP and UDP 53) to `dns01` the
-same way it proxies 443 to the registry. Two binding gotchas found and
-fixed here, both confirmed on this NUC:
+Two binding gotchas found and fixed, both confirmed on this NUC:
 
 - **Inside the container:** `systemd-resolved`'s stub listener occupies
-  `127.0.0.53:53`/`127.0.0.54:53` by default, and nginx needs a wildcard
-  `0.0.0.0:53` bind for the passthrough — a wildcard bind conflicts with
-  *any* existing specific-address bind on the same port, so nginx failed to
-  start until the script disabled the stub listener (`DNSStubListener=no`
-  in `resolved.conf`) and repointed `/etc/resolv.conf` at systemd-resolved's
-  non-stub upstream file. Resolution still works the same afterward — this
-  only changes which local socket processes talk to, not what answers
-  queries.
+  `127.0.0.53:53`/`127.0.0.54:53` by default, which conflicts with
+  `dnsmasq` binding port 53 — a wildcard bind conflicts with *any* existing
+  specific-address bind on the same port, and even a specific `127.0.0.1`
+  bind can collide with the stub's own loopback addresses. Fixed by
+  stopping and disabling `systemd-resolved` entirely (`DNSStubListener=no`
+  wasn't sufficient on its own here) and replacing `/etc/resolv.conf` with
+  a plain static file pointing at `dns01` directly.
 - **On the host:** every Incus zone's own dnsmasq already listens on port
   53 on its own bridge IP (`10.0.0.1:53`, `10.1.0.1:53`, ...). The Incus
-  proxy device that exposes `ingress` to the LAN therefore can't bind
-  `0.0.0.0:53` either — it has to bind the host's actual LAN IP
-  specifically (auto-detected via `ip route get 1.1.1.1`), which doesn't
-  overlap with any of the bridge-specific binds. The same reasoning is why
-  the 443 proxy device also binds the LAN IP specifically rather than
-  `0.0.0.0`, even though nothing else currently conflicts on 443.
+  proxy devices that expose `ingress` to the LAN therefore can't bind
+  `0.0.0.0` either — they bind the host's actual LAN IP specifically
+  (`host_lan_ip()` in `lib.sh`, via `ip route get 1.1.1.1`), which doesn't
+  overlap with any of the bridge-specific binds. Same reasoning for the 443
+  proxy device, even though nothing else currently conflicts on that port.
 
 ## Note on why there's a dedicated ingress zone
 
@@ -204,11 +252,11 @@ reached.
 
 ## What's next
 
-Once zones + DNS + registry are running: a GitHub Actions self-hosted
-runner (containerized, ephemeral, placed in `cicd-trusted`), an ingestion
-runner in `cicd-quarantine` for external vendor content, and CA/IdP/IGA
-containers in `mgmt` alongside `dns01`. Each follows the same pattern — add
-its host(s) to `config/dns/hosts.env`, write
+Zones, DNS, registry, and LAN ingress are all running. Next: a GitHub
+Actions self-hosted runner (containerized, ephemeral, placed in
+`cicd-trusted`), an ingestion runner in `cicd-quarantine` for external
+vendor content, and CA/IdP/IGA containers in `mgmt` alongside `dns01`. Each
+follows the same pattern — add its host(s) to `config/dns/hosts.env`, write
 `scripts/services/<name>/10-install.sh` sourcing `config/common.env` +
-`config/networks/zones.env` + `config/dns/hosts.env` the same way
-`dns/10-install.sh` and `registry/10-install.sh` do.
+`config/networks/zones.env` + `config/dns/hosts.env` the same way the
+existing service scripts do.

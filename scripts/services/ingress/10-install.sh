@@ -1,13 +1,25 @@
 #!/usr/bin/env bash
 # Stands up the ingress container: the ONLY thing in this whole architecture
 # with a foot on the physical LAN (via Incus proxy devices forwarding the
-# host's ports 443 and 53 into this container). It does one job —
-# TCP/UDP-passthrough proxy LAN traffic to specific internal services — so
-# that no other zone ever needs to be reachable from outside the NUC. Each
-# service it fronts that needs a *new* internal zone reachable gets its own
-# narrow, explicit ACL exception there (added here, not a blanket
-# "ingress can reach everything" rule) — DNS needed none, since mgmt-acl
-# already allows every zone to reach dns01 on port 53.
+# host's ports 443 and 53 into this container). Two small single-purpose
+# services, not one: nginx does plain TCP passthrough for 443 (no TLS
+# termination — clients see the real backend cert unchanged), and a local
+# dnsmasq answers DNS for the LAN.
+#
+# DNS needs its own resolver here rather than just relaying to dns01,
+# because of a real constraint: dns01 always answers with a host's true
+# internal IP, which is unreachable from the LAN for anything not fronted
+# by ingress. A LAN client needs a *different* answer for those hostnames
+# (this container's LAN address instead). A BIND-view split keyed on client
+# source was tried and doesn't work — Incus's inter-zone NAT rewrites the
+# source to the destination zone's own gateway IP before it reaches named,
+# so source-based view matching can't tell ingress-relayed traffic apart
+# from anything else. Overriding by query *name* here, one hop earlier,
+# sidesteps that entirely.
+#
+# Each service exposed through here that needs a new internal zone reachable
+# gets its own narrow, explicit ACL exception there (added here, not a
+# blanket "ingress can reach everything" rule).
 set -euo pipefail
 exec </dev/null   # never block on stdin — some remote-exec transports don't inherit /dev/null reliably
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -15,12 +27,15 @@ source ../lib.sh
 source ../../../config/common.env
 source ../../../config/networks/zones.env
 source ../../../config/dns/hosts.env
+source ../../../config/dns/lan-exposed.env
 
 INGRESS_CONTAINER="ingress"
 INGRESS_ZONE="$(host_entry_for "$INGRESS_CONTAINER" | cut -d: -f1)"
 INGRESS_CIDR="$(zone_cidr_for "$INGRESS_ZONE")"
 INGRESS_ADDRESS="$(resolve_host_ip "$INGRESS_CONTAINER")"
 DNS_ADDRESS="$(resolve_host_ip dns01)"
+REGISTRY_ADDRESS="$(resolve_host_ip registry)"
+HOST_LAN_IP="$(host_lan_ip)"
 
 if container_exists "$INGRESS_CONTAINER"; then
     log "container '$INGRESS_CONTAINER' already exists, skipping create"
@@ -39,28 +54,31 @@ for _ in $(seq 1 30); do
     sleep 2
 done
 
-log "installing nginx (stream module for TCP passthrough — no TLS termination here, clients see the real backend cert end to end)"
+log "installing nginx (443 passthrough) and dnsmasq (LAN DNS)"
 incus exec "$INGRESS_CONTAINER" -- bash -c \
-    'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y nginx-core libnginx-mod-stream'
+    'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y nginx-core libnginx-mod-stream dnsmasq'
 
 # systemd-resolved's stub listener binds 127.0.0.53/54:53 by default, which
-# blocks nginx from binding the wildcard 0.0.0.0:53 it needs for the DNS
-# passthrough below (a wildcard bind conflicts with any existing specific
-# bind on the same port). This container doesn't need the stub — repoint
-# resolv.conf at systemd-resolved's direct (non-stub) upstream file instead,
-# which keeps normal resolution working without occupying port 53.
+# would conflict with dnsmasq binding port 53 (a wildcard bind conflicts
+# with any existing specific-address bind on the same port; even binding
+# 127.0.0.1 specifically can collide since systemd-resolved's own stub also
+# sits on a 127.0.0.0/8 address). This container doesn't need the stub —
+# repoint resolv.conf at systemd-resolved's direct (non-stub) upstream file
+# instead, which keeps normal resolution working without occupying port 53.
 log "freeing port 53 inside the container: disabling systemd-resolved's stub listener"
 incus exec "$INGRESS_CONTAINER" -- bash -c '
     set -e
+    systemctl stop systemd-resolved
+    systemctl disable systemd-resolved
     if ! grep -q "^DNSStubListener=no" /etc/systemd/resolved.conf; then
         sed -i "s/^#\?DNSStubListener=.*/DNSStubListener=no/" /etc/systemd/resolved.conf
         grep -q "^DNSStubListener=no" /etc/systemd/resolved.conf || echo "DNSStubListener=no" >> /etc/systemd/resolved.conf
     fi
-    ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
-    systemctl restart systemd-resolved
+    rm -f /etc/resolv.conf
+    printf "nameserver %s\nnameserver 1.1.1.1\n" "'"${DNS_ADDRESS}"'" > /etc/resolv.conf
 '
 
-log "configuring nginx stream proxy: LAN:443 -> registry.${DOMAIN}:443, LAN:53 -> dns01"
+log "configuring nginx stream proxy: LAN:443 -> registry (${REGISTRY_ADDRESS})"
 incus exec "$INGRESS_CONTAINER" -- bash -c "cat > /etc/nginx/nginx.conf" <<EOF
 user www-data;
 worker_processes auto;
@@ -71,23 +89,16 @@ events {
     worker_connections 1024;
 }
 
-# Plain TCP/UDP passthrough, not an HTTP reverse proxy: no cert is
-# terminated or re-issued here, so there's exactly one cert to manage (the
-# backend's) and clients see it directly, unchanged. Add one more
-# \`server {}\` block per additional exposed service, each with its own
-# upstream.
+# Plain TCP passthrough, not an HTTP reverse proxy: no cert is terminated
+# or re-issued here, so there's exactly one cert to manage (the backend's)
+# and clients see it directly, unchanged. Add one more \`server {}\` block
+# per additional exposed TCP service, each with its own upstream — the
+# upstream is a raw IP, not a hostname, so it doesn't depend on this
+# container's own DNS resolution at all.
 stream {
     server {
         listen 443;
-        proxy_pass registry.${DOMAIN}:443;
-    }
-    server {
-        listen 53;
-        proxy_pass ${DNS_ADDRESS}:53;
-    }
-    server {
-        listen 53 udp;
-        proxy_pass ${DNS_ADDRESS}:53;
+        proxy_pass ${REGISTRY_ADDRESS}:443;
     }
 }
 EOF
@@ -96,13 +107,39 @@ incus exec "$INGRESS_CONTAINER" -- nginx -t
 incus exec "$INGRESS_CONTAINER" -- systemctl restart nginx
 incus exec "$INGRESS_CONTAINER" -- systemctl enable nginx
 
+log "configuring dnsmasq: override LAN_EXPOSED hosts to ${HOST_LAN_IP}, forward the rest of ${DOMAIN} to dns01"
+DNSMASQ_CONF="$(mktemp)"
+{
+    echo "no-resolv"
+    echo "no-hosts"
+    echo "bind-interfaces"
+    echo "listen-address=127.0.0.1"
+    echo "port=53"
+    echo
+    echo "# anything under \$DOMAIN not overridden below still gets the real answer"
+    echo "server=/${DOMAIN}/${DNS_ADDRESS}"
+    echo
+    echo "# everything else"
+    echo "server=1.1.1.1"
+    echo "server=9.9.9.9"
+    echo
+    echo "# hosts a LAN client can only reach via this container (config/dns/lan-exposed.env)"
+    for hostname in $LAN_EXPOSED; do
+        echo "address=/${hostname}.${DOMAIN}/${HOST_LAN_IP}"
+    done
+} > "$DNSMASQ_CONF"
+incus file push "$DNSMASQ_CONF" "$INGRESS_CONTAINER/etc/dnsmasq.conf"
+rm -f "$DNSMASQ_CONF"
+
+incus exec "$INGRESS_CONTAINER" -- systemctl restart dnsmasq
+incus exec "$INGRESS_CONTAINER" -- systemctl enable dnsmasq
+
 # Bind to the host's actual LAN address, not the 0.0.0.0 wildcard: every
 # Incus zone's own dnsmasq already listens on port 53 on its own bridge IP
 # (10.0.0.1:53, 10.1.0.1:53, ...), and a wildcard bind conflicts with any
 # existing specific-address bind on the same port — confirmed on this NUC
 # (proxy device add failed with "address already in use" until this was
 # scoped to the LAN IP specifically).
-HOST_LAN_IP="$(ip -4 route get 1.1.1.1 | grep -oP 'src \K\S+')"
 log "exposing the container's 443 and 53 on the host's LAN address ($HOST_LAN_IP)"
 add_lan_proxy() {
     local name="$1" listen="$2" connect="$3"

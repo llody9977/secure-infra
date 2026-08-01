@@ -5,6 +5,16 @@
 # config/common.env + config/networks/zones.env + config/dns/hosts.env —
 # retargeting this repo to a different domain/subnet plan means editing
 # those three files, not this script.
+#
+# Answers the real internal IP for every host, always — including hosts
+# fronted by ingress. LAN clients relayed through ingress need a *different*
+# answer (the host's LAN address, not the unreachable internal one), but
+# that override happens inside ingress's own resolver
+# (scripts/services/ingress/10-install.sh), not here. A BIND-view-based
+# split by client source was tried and doesn't work: Incus's inter-zone NAT
+# rewrites the source address to the destination zone's own gateway IP
+# before it reaches named, so query-source-based view matching can't tell
+# ingress-relayed traffic apart from anything else.
 set -euo pipefail
 exec </dev/null   # never block on stdin — some remote-exec transports don't inherit /dev/null reliably
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -123,6 +133,18 @@ log "pushing generated zone config"
 incus file push "$BUILD_DIR/named.conf.local" "$DNS_CONTAINER/etc/bind/named.conf.local"
 incus file push "$BUILD_DIR/named.conf.options" "$DNS_CONTAINER/etc/bind/named.conf.options"
 incus file push "$BUILD_DIR/db.zone" "$DNS_CONTAINER/etc/bind/db.zone"
+
+# Restore the package's default named.conf and clean up files left over from
+# an earlier split-horizon-views experiment that didn't work out (BIND view
+# matching can't see through Incus's inter-zone NAT) — harmless if these
+# were never created.
+cat > "$BUILD_DIR/named.conf" <<'DEFAULT_EOF'
+include "/etc/bind/named.conf.options";
+include "/etc/bind/named.conf.local";
+include "/etc/bind/named.conf.root-hints";
+DEFAULT_EOF
+incus file push "$BUILD_DIR/named.conf" "$DNS_CONTAINER/etc/bind/named.conf"
+incus exec "$DNS_CONTAINER" -- rm -f /etc/bind/db.zone.internal /etc/bind/db.zone.external
 
 log "validating zone file"
 incus exec "$DNS_CONTAINER" -- named-checkzone "$DOMAIN" /etc/bind/db.zone
