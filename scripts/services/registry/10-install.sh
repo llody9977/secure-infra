@@ -19,6 +19,7 @@ source ../lib.sh
 source ../../../config/common.env
 source ../../../config/networks/zones.env
 source ../../../config/dns/hosts.env
+source ../../../config/vault.env
 
 # Pin to a specific release + its published digest (verified before
 # extracting) rather than trusting whatever "latest" resolves to later.
@@ -339,5 +340,147 @@ incus exec "$REGISTRY_CONTAINER" -- bash -c "
     fi
 "
 
+# --- PKI: swap Harbor's bootstrap self-signed cert for one issued by
+# Vault's own CA (see scripts/services/vault/10-install.sh's PKI section),
+# short-lived and auto-renewed the same way Vault renews its own. Uses a
+# plain AppRole-authenticated script on a systemd timer, not Vault Agent —
+# considered and set aside: Agent's `template` stanza would need two
+# separate templates (cert file, key file) each independently calling
+# `secret "pki/issue/harbor" ...`, and each call to that endpoint issues a
+# brand-new cert+key pair — the cert template and key template would end
+# up as two DIFFERENT keypairs that don't match each other. Avoiding that
+# mismatch cleanly means one atomic issuance written to both files at
+# once, which is simpler to just script directly (matching every other
+# renewal mechanism already in this repo) than to solve inside Agent's
+# templating language.
+log "ensuring vault policy + AppRole exist for harbor's PKI cert"
+HARBOR_POLICY_JSON='{"policy": "path \"pki/issue/harbor\" {\n  capabilities = [\"create\", \"update\"]\n}"}'
+curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/harbor-pki-issue" \
+    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "$HARBOR_POLICY_JSON" >/dev/null
+
+curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/harbor" \
+    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+    -d '{"token_policies": "harbor-pki-issue", "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
+    >/dev/null
+
+curl -sk -X POST "${VAULT_URL}/v1/pki/roles/harbor" \
+    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+    -d "{\"allowed_domains\": \"${REGISTRY_FQDN}\", \"allow_subdomains\": false, \"allow_bare_domains\": true, \"max_ttl\": \"${VAULT_PKI_LEAF_TTL}\", \"ttl\": \"${VAULT_PKI_LEAF_TTL}\"}" \
+    >/dev/null
+
+HARBOR_ROLE_ID="$(curl -sk "${VAULT_URL}/v1/auth/approle/role/harbor/role-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["role_id"])')"
+
+log "provisioning harbor's Vault AppRole credentials for PKI issuance"
+TMP_ROLE_ID="$(mktemp)"
+printf '%s' "$HARBOR_ROLE_ID" > "$TMP_ROLE_ID"
+incus file push "$TMP_ROLE_ID" "$REGISTRY_CONTAINER/root/vault-role-id"
+shred -u "$TMP_ROLE_ID" 2>/dev/null || rm -f "$TMP_ROLE_ID"
+incus exec "$REGISTRY_CONTAINER" -- chmod 600 /root/vault-role-id
+
+if incus exec "$REGISTRY_CONTAINER" -- test -f /root/vault-secret-id; then
+    log "harbor already has a vault secret_id, skipping generation"
+else
+    HARBOR_SECRET_ID="$(curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/harbor/secret-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["secret_id"])')"
+    TMP_SECRET_ID="$(mktemp)"
+    printf '%s' "$HARBOR_SECRET_ID" > "$TMP_SECRET_ID"
+    incus file push "$TMP_SECRET_ID" "$REGISTRY_CONTAINER/root/vault-secret-id"
+    shred -u "$TMP_SECRET_ID" 2>/dev/null || rm -f "$TMP_SECRET_ID"
+    incus exec "$REGISTRY_CONTAINER" -- chmod 600 /root/vault-secret-id
+fi
+
+log "installing harbor's cert-renewal script + timer"
+HARBOR_RENEW_SCRIPT="$(mktemp)"
+cat > "$HARBOR_RENEW_SCRIPT" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+CERT_PATH=/etc/harbor/ssl/${REGISTRY_FQDN}.crt
+RENEW_BEFORE_SECONDS=\$(( ${VAULT_PKI_RENEW_BEFORE_DAYS} * 86400 ))
+
+if openssl x509 -checkend "\$RENEW_BEFORE_SECONDS" -noout -in "\$CERT_PATH" 2>/dev/null; then
+    echo "harbor-cert-renew: cert still valid for more than ${VAULT_PKI_RENEW_BEFORE_DAYS} days, nothing to do"
+    exit 0
+fi
+
+echo "harbor-cert-renew: cert expiring within ${VAULT_PKI_RENEW_BEFORE_DAYS} days, renewing"
+ROLE_ID="\$(cat /root/vault-role-id)"
+SECRET_ID="\$(cat /root/vault-secret-id)"
+VAULT_TOKEN="\$(curl -sk -X POST "${VAULT_URL}/v1/auth/approle/login" \\
+    -d "{\\"role_id\\":\\"\${ROLE_ID}\\",\\"secret_id\\":\\"\${SECRET_ID}\\"}" \\
+    | jq -r .auth.client_token)"
+[ -n "\$VAULT_TOKEN" ] && [ "\$VAULT_TOKEN" != "null" ] || { echo "harbor-cert-renew: vault auth failed" >&2; exit 1; }
+
+CERT_JSON="\$(curl -sk -X POST "${VAULT_URL}/v1/pki/issue/harbor" -H "X-Vault-Token: \${VAULT_TOKEN}" \\
+    -d '{"common_name":"${REGISTRY_FQDN}","ttl":"${VAULT_PKI_LEAF_TTL}"}')"
+echo "\$CERT_JSON" | python3 -c 'import json,sys
+d = json.load(sys.stdin)["data"]
+print(d["certificate"])
+print("\n".join(d["ca_chain"]))' > "\$CERT_PATH"
+echo "\$CERT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["private_key"])' > /etc/harbor/ssl/${REGISTRY_FQDN}.key
+chmod 640 /etc/harbor/ssl/${REGISTRY_FQDN}.key
+
+# NOT "systemctl restart docker" — confirmed against the live deployment
+# that restarting the docker daemon does not bring Harbor's own
+# containers back up on its own (they exited and stayed down, "Exited
+# (128)", until docker compose was told to reconcile state again). Harbor
+# reads its TLS files at container start, so its own compose stack needs
+# an explicit "up -d" to actually pick up the new cert.
+cd /opt/harbor && docker compose up -d
+echo "harbor-cert-renew: done"
+EOF
+incus file push "$HARBOR_RENEW_SCRIPT" "$REGISTRY_CONTAINER/usr/local/bin/harbor-cert-renew.sh"
+rm -f "$HARBOR_RENEW_SCRIPT"
+incus exec "$REGISTRY_CONTAINER" -- chmod 700 /usr/local/bin/harbor-cert-renew.sh
+incus exec "$REGISTRY_CONTAINER" -- bash -c "command -v jq >/dev/null || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y jq)"
+
+HARBOR_RENEW_SERVICE="$(mktemp)"
+cat > "$HARBOR_RENEW_SERVICE" <<'EOF'
+[Unit]
+Description=Renew Harbor's PKI-issued TLS cert if it's close to expiry
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/harbor-cert-renew.sh
+EOF
+incus file push "$HARBOR_RENEW_SERVICE" "$REGISTRY_CONTAINER/etc/systemd/system/harbor-cert-renew.service"
+rm -f "$HARBOR_RENEW_SERVICE"
+
+HARBOR_RENEW_TIMER="$(mktemp)"
+cat > "$HARBOR_RENEW_TIMER" <<'EOF'
+[Unit]
+Description=Daily check of Harbor's TLS cert expiry
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+incus file push "$HARBOR_RENEW_TIMER" "$REGISTRY_CONTAINER/etc/systemd/system/harbor-cert-renew.timer"
+rm -f "$HARBOR_RENEW_TIMER"
+incus exec "$REGISTRY_CONTAINER" -- systemctl daemon-reload
+incus exec "$REGISTRY_CONTAINER" -- systemctl enable --now harbor-cert-renew.timer
+
+# First real issuance happens now rather than waiting for the daily timer
+# — same "already PKI-issued?" check as Vault's own cert (issuer, not CN:
+# the bootstrap self-signed cert has the identical CN, so a CN check would
+# never detect the difference).
+CURRENT_ISSUER="$(incus exec "$REGISTRY_CONTAINER" -- openssl x509 -noout -issuer -in "/etc/harbor/ssl/${REGISTRY_FQDN}.crt" 2>/dev/null || true)"
+if echo "$CURRENT_ISSUER" | grep -q "Internal CA"; then
+    log "harbor's cert is already PKI-issued, skipping initial issuance"
+else
+    log "issuing harbor's first PKI cert (replacing the bootstrap self-signed one)"
+    # The renewal script's own "still valid?" check would otherwise skip
+    # a cert that's merely self-signed-but-not-yet-expired (825 days) —
+    # removing the file first is what actually forces this one issuance;
+    # calling the script against the still-present self-signed cert would
+    # just no-op.
+    incus exec "$REGISTRY_CONTAINER" -- rm -f "/etc/harbor/ssl/${REGISTRY_FQDN}.crt"
+    incus exec "$REGISTRY_CONTAINER" -- /usr/local/bin/harbor-cert-renew.sh
+fi
+
 log "done. Harbor UI: https://${REGISTRY_FQDN} — admin password in /root/harbor-admin-password inside '$REGISTRY_CONTAINER' (600, root-only, never committed)"
 log "robot credentials (push-quarantine, promote, pull-trusted) are in Vault at secret/data/registry/robot-<name> — never on disk here"
+log "harbor's TLS cert is now PKI-issued (${VAULT_PKI_LEAF_TTL} TTL), auto-renewed by harbor-cert-renew.timer"
