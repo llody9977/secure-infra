@@ -21,6 +21,7 @@ source ../../../config/common.env
 source ../../../config/networks/zones.env
 source ../../../config/dns/hosts.env
 source ../../../config/n8n.env
+source ../../../config/vault.env
 
 N8N_CONTAINER="n8n"
 N8N_ZONE="$(host_entry_for "$N8N_CONTAINER" | cut -d: -f1)"
@@ -185,7 +186,132 @@ if [ -f "$AUTHORIZED_KEYS" ]; then
 fi
 echo "${FORCED_COMMAND} ${N8N_PUBKEY}" | sudo -u "$DEPLOY_USER" tee -a "$AUTHORIZED_KEYS" >/dev/null
 
+# --- PKI: swap n8n's bootstrap self-signed cert for one issued by Vault's
+# own CA, short-lived and auto-renewed — same pattern as Harbor's (see
+# scripts/services/registry/10-install.sh), a plain AppRole-authenticated
+# script on a systemd timer rather than Vault Agent (avoids two
+# independent `pki/issue` calls for cert vs key ending up as mismatched
+# keypairs — see that script's comment for the full reasoning).
+VAULT_ADDRESS="$(resolve_host_ip vault)"
+VAULT_URL="https://${VAULT_ADDRESS}:8200"
+VAULT_ROOT_TOKEN="$(incus exec vault -- python3 -c "import json; print(json.load(open('/root/vault-init-credentials.json'))['root_token'])")"
+
+log "ensuring vault policy + AppRole exist for n8n's PKI cert"
+N8N_POLICY_JSON='{"policy": "path \"pki/issue/n8n\" {\n  capabilities = [\"create\", \"update\"]\n}"}'
+curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/n8n-pki-issue" \
+    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "$N8N_POLICY_JSON" >/dev/null
+
+curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/n8n" \
+    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+    -d '{"token_policies": "n8n-pki-issue", "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
+    >/dev/null
+
+curl -sk -X POST "${VAULT_URL}/v1/pki/roles/n8n" \
+    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+    -d "{\"allowed_domains\": \"${N8N_FQDN}\", \"allow_subdomains\": false, \"allow_bare_domains\": true, \"max_ttl\": \"${VAULT_PKI_LEAF_TTL}\", \"ttl\": \"${VAULT_PKI_LEAF_TTL}\"}" \
+    >/dev/null
+
+N8N_ROLE_ID="$(curl -sk "${VAULT_URL}/v1/auth/approle/role/n8n/role-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["role_id"])')"
+
+log "provisioning n8n's Vault AppRole credentials for PKI issuance"
+TMP_ROLE_ID="$(mktemp)"
+printf '%s' "$N8N_ROLE_ID" > "$TMP_ROLE_ID"
+incus file push "$TMP_ROLE_ID" "$N8N_CONTAINER/root/vault-role-id"
+shred -u "$TMP_ROLE_ID" 2>/dev/null || rm -f "$TMP_ROLE_ID"
+incus exec "$N8N_CONTAINER" -- chmod 600 /root/vault-role-id
+
+if incus exec "$N8N_CONTAINER" -- test -f /root/vault-secret-id; then
+    log "n8n already has a vault secret_id, skipping generation"
+else
+    N8N_SECRET_ID="$(curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/n8n/secret-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["secret_id"])')"
+    TMP_SECRET_ID="$(mktemp)"
+    printf '%s' "$N8N_SECRET_ID" > "$TMP_SECRET_ID"
+    incus file push "$TMP_SECRET_ID" "$N8N_CONTAINER/root/vault-secret-id"
+    shred -u "$TMP_SECRET_ID" 2>/dev/null || rm -f "$TMP_SECRET_ID"
+    incus exec "$N8N_CONTAINER" -- chmod 600 /root/vault-secret-id
+fi
+
+log "installing n8n's cert-renewal script + timer"
+N8N_RENEW_SCRIPT="$(mktemp)"
+cat > "$N8N_RENEW_SCRIPT" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+CERT_PATH=/var/lib/n8n/tls/n8n.crt
+RENEW_BEFORE_SECONDS=\$(( ${VAULT_PKI_RENEW_BEFORE_DAYS} * 86400 ))
+
+if openssl x509 -checkend "\$RENEW_BEFORE_SECONDS" -noout -in "\$CERT_PATH" 2>/dev/null; then
+    echo "n8n-cert-renew: cert still valid for more than ${VAULT_PKI_RENEW_BEFORE_DAYS} days, nothing to do"
+    exit 0
+fi
+
+echo "n8n-cert-renew: cert expiring within ${VAULT_PKI_RENEW_BEFORE_DAYS} days, renewing"
+ROLE_ID="\$(cat /root/vault-role-id)"
+SECRET_ID="\$(cat /root/vault-secret-id)"
+VAULT_TOKEN="\$(curl -sk -X POST "${VAULT_URL}/v1/auth/approle/login" \\
+    -d "{\\"role_id\\":\\"\${ROLE_ID}\\",\\"secret_id\\":\\"\${SECRET_ID}\\"}" \\
+    | jq -r .auth.client_token)"
+[ -n "\$VAULT_TOKEN" ] && [ "\$VAULT_TOKEN" != "null" ] || { echo "n8n-cert-renew: vault auth failed" >&2; exit 1; }
+
+CERT_JSON="\$(curl -sk -X POST "${VAULT_URL}/v1/pki/issue/n8n" -H "X-Vault-Token: \${VAULT_TOKEN}" \\
+    -d '{"common_name":"${N8N_FQDN}","ttl":"${VAULT_PKI_LEAF_TTL}"}')"
+echo "\$CERT_JSON" | python3 -c 'import json,sys
+d = json.load(sys.stdin)["data"]
+print(d["certificate"])
+print("\n".join(d["ca_chain"]))' > "\$CERT_PATH"
+echo "\$CERT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["private_key"])' > /var/lib/n8n/tls/n8n.key
+chown n8n:n8n "\$CERT_PATH" /var/lib/n8n/tls/n8n.key
+chmod 640 /var/lib/n8n/tls/n8n.key
+
+systemctl restart n8n
+echo "n8n-cert-renew: done"
+EOF
+incus file push "$N8N_RENEW_SCRIPT" "$N8N_CONTAINER/usr/local/bin/n8n-cert-renew.sh"
+rm -f "$N8N_RENEW_SCRIPT"
+incus exec "$N8N_CONTAINER" -- chmod 700 /usr/local/bin/n8n-cert-renew.sh
+incus exec "$N8N_CONTAINER" -- bash -c "command -v jq >/dev/null || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y jq)"
+
+N8N_RENEW_SERVICE="$(mktemp)"
+cat > "$N8N_RENEW_SERVICE" <<'EOF'
+[Unit]
+Description=Renew n8n's PKI-issued TLS cert if it's close to expiry
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/n8n-cert-renew.sh
+EOF
+incus file push "$N8N_RENEW_SERVICE" "$N8N_CONTAINER/etc/systemd/system/n8n-cert-renew.service"
+rm -f "$N8N_RENEW_SERVICE"
+
+N8N_RENEW_TIMER="$(mktemp)"
+cat > "$N8N_RENEW_TIMER" <<'EOF'
+[Unit]
+Description=Daily check of n8n's TLS cert expiry
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+incus file push "$N8N_RENEW_TIMER" "$N8N_CONTAINER/etc/systemd/system/n8n-cert-renew.timer"
+rm -f "$N8N_RENEW_TIMER"
+incus exec "$N8N_CONTAINER" -- systemctl daemon-reload
+incus exec "$N8N_CONTAINER" -- systemctl enable --now n8n-cert-renew.timer
+
+CURRENT_ISSUER="$(incus exec "$N8N_CONTAINER" -- openssl x509 -noout -issuer -in /var/lib/n8n/tls/n8n.crt 2>/dev/null || true)"
+if echo "$CURRENT_ISSUER" | grep -q "Internal CA"; then
+    log "n8n's cert is already PKI-issued, skipping initial issuance"
+else
+    log "issuing n8n's first PKI cert (replacing the bootstrap self-signed one)"
+    incus exec "$N8N_CONTAINER" -- rm -f /var/lib/n8n/tls/n8n.crt
+    incus exec "$N8N_CONTAINER" -- /usr/local/bin/n8n-cert-renew.sh
+fi
+
 log "done. n8n API: ${N8N_URL}  (expose via ingress for the UI — see ingress/10-install.sh)"
+log "n8n's TLS cert is now PKI-issued (${VAULT_PKI_LEAF_TTL} TTL), auto-renewed by n8n-cert-renew.timer"
 log "first run: open the UI, create the owner account (n8n has no default admin — you set it up), then build:"
 log "  1) Schedule Trigger -> SSH node (host=$(host_lan_ip 2>/dev/null || echo '<nuc-lan-ip>'), user=${DEPLOY_USER}, key=/var/lib/n8n/.ssh/id_ed25519) -> command: run-all"
 log "  2) Webhook Trigger (path: quarantine-scan, from Harbor's per-project webhook) -> SSH \"scan-quarantine <ref>\" -> SSH \"evaluate-promotion <ref>\" -> IF promote: SSH \"promote <ref>\", ELSE: SSH \"reject <ref>\" — see docs/DEPLOYMENT.md's Note on the quarantine->trusted promotion pipeline"
