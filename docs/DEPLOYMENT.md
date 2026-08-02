@@ -1223,28 +1223,26 @@ n8n" above):
    visible rather than silently mis-trusted.
 
 2. **`30-evaluate-promotion.py`** (via its `.sh` wrapper) — decides
-   promote or reject:
-   - **Hard reject, never overridden by the AI review**: any finding with
-     `known_exploited` AND `ransomware_used`, or a Critical finding with
-     `epss_score >= PROMOTION_EPSS_HARD_REJECT` (0.50) on an
-     `internet_facing=true` app.
-   - **Auto-promote, skips AI review entirely**: no Critical/High
-     findings, no `known_exploited`, every `epss_score` below
-     `PROMOTION_EPSS_LOW` (0.10).
-   - **Gray zone**: every remaining finding gets reviewed by
-     `ai_review_provider.py` — the exact same reviewer, same
-     disposition/confidence contract, already used for Critical/High
-     finding triage (`40-ai-review.py`), reused unmodified. A finding
-     "clears" only if its disposition is `likely_false_positive` or
-     `likely_duplicate_noise` AND confidence is not `low` — a
-     low-confidence or `needs_more_info` verdict is treated as
-     inconclusive, which rejects. The image promotes only if every
-     gray-zone finding clears. **This is a fully automated decision — no
-     human approval gate** — confirmed explicitly with the user before
-     building this: the AI review's verdict is acted on directly, the same
-     tradeoff already accepted for the false-positive auto-marking in
-     `40-ai-review.py`, just extended to a higher-stakes decision (image
-     trust, not just finding status).
+   promote or reject. **Fully deterministic, no AI review, no gray zone,
+   no human approval gate** — this originally had a three-tier
+   hard-reject/auto-promote/gray-zone-via-AI design, but the gray zone was
+   removed after real use kept hitting the local LLM's throughput/
+   availability limits (see "Note on the local LLM" below): a gate that
+   decides what's allowed to run shouldn't depend on an LLM that might be
+   unreachable or take hundreds of seconds per finding. An image is
+   rejected if any active finding trips one of these, checked in order,
+   otherwise it promotes:
+   - `known_exploited` AND `ransomware_used` — CISA's own worst-case
+     signal, rejected regardless of anything else.
+   - `known_exploited` AND severity in (Critical, High) — a KEV-listed
+     high-severity vulnerability doesn't need ransomware use confirmed too.
+   - Critical severity with `epss_score >= PROMOTION_EPSS_HARD_REJECT`
+     (0.50) on an `internet_facing=true` app.
+   - Critical/High severity with `epss_score >= PROMOTION_EPSS_LOW`
+     (0.10) — this threshold used to be where auto-promote kicked in
+     regardless of severity; it's now the bar above which a Critical/High
+     finding is rejected outright instead of needing judgment. Everything
+     below it, at any severity, promotes.
    - Every decision is written back to DefectDojo as product metadata
      (`promotion_decision`, `promotion_reason`) so "why was this promoted"
      is always answerable later, and prints exactly `PROMOTE` or `REJECT`
@@ -1285,16 +1283,20 @@ Whatever eventually builds application images should push using that
 robot account, and real workload deployments should pull using
 `pull-trusted` — never the Harbor admin account for either.
 
-**AI-review-dependent testing was deliberately deferred**: the local
-LLM's request queue was found jammed during this build (Ollama's `-np 1`
-single-slot serving means a client-side timeout doesn't cancel the
-still-running server-side generation, so abandoned requests pile up
-faster than new ones can be served — see "Note on the local LLM"). The
-gray-zone path's logic was still verified correct under this condition:
-every finding review failed with `timed out`, and the evaluator correctly
-treated that as inconclusive and rejected rather than promoting — but
-real gray-zone promotion decisions should be re-tested once the LLM
-resourcing question has an actual answer, not assumed to work from this.
+**The gray-zone/AI-review tier was removed entirely, not just deferred**:
+it originally existed to adjudicate findings that didn't clearly hard-
+reject or auto-promote, using the same local LLM as `40-ai-review.py`'s
+finding triage. In practice this repeatedly hit the LLM's real throughput/
+availability limits (Ollama's `-np 1` single-slot serving means a
+client-side timeout doesn't cancel the still-running server-side
+generation, so abandoned requests pile up faster than new ones can be
+served — see "Note on the local LLM") — confirmed both as a jammed queue
+during initial testing and later as the LLM simply not being deployed at
+all during a rebuild. A gate that decides what's allowed to run
+shouldn't depend on a component that can be unavailable or take hundreds
+of seconds per finding. `30-evaluate-promotion.py` is now fully
+deterministic (KEV/EPSS/severity thresholds only) — see its own module
+docstring for the exact rules.
 
 **The `push-quarantine` side is now real, not manual**: `secure-pipeline`
 (the GitHub repo the runner is registered against) has a
@@ -1318,6 +1320,43 @@ resolving `vault.home.arap` from inside a container, which is what caught
 it. Fixed by re-running `dns/10-install.sh`; see the new warning comment
 in `config/dns/hosts.env` — re-run that script any time this file changes
 on an already-deployed host, not just on first install.
+
+## Note on routing infrastructure images through the promotion pipeline
+
+Prompted by noticing Harbor's `trusted` project was essentially empty:
+none of this repo's own infrastructure (Harbor's own stack, DefectDojo's
+sidecars) was actually deployed from Harbor-approved images — every
+service pulls directly from its real upstream (Docker Hub, GitHub
+releases) and always has. The quarantine->trusted pipeline built for
+application images had never been exercised by anything this repo
+depends on to run itself.
+
+`config/vendor_images.env` inventories every third-party image an
+infrastructure service pulls directly (`service:image-name:upstream-ref`,
+confirmed against Harbor v2.15.2's actual released compose template and
+DefectDojo 3.1.305's actual Dockerfiles/compose file — not guessed).
+`scripts/services/registry/import-vendor-image.sh <upstream-ref>
+<name:tag>` pulls one directly from upstream, tags it, and pushes it into
+`quarantine` using the existing `push-quarantine` robot — the entry point
+into the same pipeline application images already use.
+`import-and-promote-vendor-images.sh <service>` chains that with the
+**existing, unmodified** scan/evaluate/promote pipeline for every image
+listed under that service, reusing 100% of what already exists — no new
+scanning or decision logic. It deliberately doesn't `set -e`: one image's
+failure shouldn't abort the batch, and every outcome (promoted/rejected/
+errored) is counted and reported, never silently dropped.
+
+**The one hard, unavoidable constraint**: Harbor cannot pull its own very
+first images from its own `trusted` project, because `trusted` doesn't
+exist until Harbor is already running. The very first bootstrap of this
+entire stack will always pull `goharbor/*` directly from upstream — no
+mechanism changes that. What this changes is everything *after* that
+first bootstrap.
+
+Retrofitting Harbor's own upgrade path and DefectDojo's build-then-deploy
+flow to actually pull from `trusted` going forward — so this stops being
+just an importer and starts being how these services actually get their
+images — is tracked as follow-on work, not yet done as of this note.
 
 ## What's next
 

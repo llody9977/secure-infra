@@ -3,45 +3,40 @@
 promote to `trusted`. Run after 26-scan-quarantine-image.sh (needs its
 EPSS/KEV/criticality enrichment already applied to the findings this reads).
 
-Decision policy (confirmed with the user before this was built — no human
-approval gate; the AI review's verdict is acted on directly):
+Fully deterministic decision policy — no AI review, no gray zone. Removed
+after real-world use kept hitting the local LLM's throughput/availability
+limits (see docs/DEPLOYMENT.md's "Note on the local LLM"), which meant
+promotion decisions for infrastructure vendor images either stalled for
+hundreds of seconds per finding or silently rejected everything whenever
+the LLM was unavailable — not an acceptable dependency for a gate that
+decides what's allowed to run. Every image is now promoted unless it
+trips one of these, checked in order:
 
-  1. HARD REJECT, never overridden by the AI review: any active finding
-     with known_exploited AND ransomware_used, or a Critical-severity
-     finding with epss_score >= PROMOTION_EPSS_HARD_REJECT on an
-     internet_facing=true app (config/app_criticality.env).
-
-  2. AUTO-PROMOTE, skips AI review entirely: no active Critical/High
-     findings, no known_exploited, and every finding's epss_score (missing
-     = 0) is below PROMOTION_EPSS_LOW. No ambiguity to adjudicate.
-
-  3. GRAY ZONE (everything else): every remaining active finding gets
-     reviewed by ai_review_provider.review_finding() exactly as
-     40-ai-review.py already reviews Critical/High findings elsewhere —
-     same system prompt, same disposition/confidence contract, reused
-     unmodified. A finding only counts as "clears this gate" if its
-     disposition is likely_false_positive/likely_duplicate_noise AND its
-     confidence is NOT low — a low-confidence or needs_more_info verdict
-     is treated as inconclusive, which rejects, not promotes. If every
-     gray-zone finding clears, the image promotes; otherwise it's rejected.
+  1. Any active finding with known_exploited AND ransomware_used — CISA's
+     own worst-case signal, rejected regardless of anything else.
+  2. Any active finding with known_exploited AND severity in
+     (Critical, High) — a KEV-listed high-severity vulnerability is
+     unacceptable on its own; it doesn't need ransomware use confirmed too.
+  3. A Critical-severity finding with epss_score >= PROMOTION_EPSS_HARD_REJECT
+     on an internet_facing=true app (config/app_criticality.env) — same
+     threshold and internet-facing distinction used before.
+  4. Any Critical/High-severity finding with epss_score >=
+     PROMOTION_EPSS_LOW — previously the threshold below which auto-
+     promote applied outright; now doubles as the bar above which a
+     Critical/High finding is rejected outright instead of needing human
+     or AI judgment. Everything below it, at any severity, promotes.
 
 Every decision is written back to DefectDojo as product-level metadata
-(promotion_decision, promotion_reason) plus the usual per-finding
-ai-review:<disposition>:<confidence> tag+note for anything the AI actually
-reviewed, so "why was this promoted" is always answerable later. Prints
-exactly PROMOTE or REJECT as the last line of stdout for the calling
-dispatcher to act on.
+(promotion_decision, promotion_reason), so "why was this promoted" is
+always answerable later. Prints exactly PROMOTE or REJECT as the last
+line of stdout for the calling dispatcher to act on.
 """
 import argparse
 import json
-import os
 import ssl
 import sys
 import urllib.error
 import urllib.request
-
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scanning"))
-import ai_review_provider  # noqa: E402
 
 TIMEOUT = 30
 
@@ -96,53 +91,30 @@ def load_app_criticality(path, repo):
     return "medium", False
 
 
-def hard_reject(findings, internet_facing, hard_reject_epss):
+def find_rejection(findings, internet_facing, hard_reject_epss, low_epss):
     for f in findings:
+        epss = f.get("epss_score") or 0
+        severity = f.get("severity")
+
         if f.get("known_exploited") and f.get("ransomware_used"):
             return f"finding {f['id']} ({f.get('title')}) is a known-exploited ransomware CVE"
-        if (internet_facing and f.get("severity") == "Critical"
-                and (f.get("epss_score") or 0) >= hard_reject_epss):
+
+        if f.get("known_exploited") and severity in ("Critical", "High"):
+            return f"finding {f['id']} ({f.get('title')}) is a KEV-listed {severity} finding"
+
+        if internet_facing and severity == "Critical" and epss >= hard_reject_epss:
             return (f"finding {f['id']} ({f.get('title')}) is Critical with "
-                    f"epss_score={f.get('epss_score')} on an internet-facing app")
+                    f"epss_score={epss} on an internet-facing app")
+
+        if severity in ("Critical", "High") and epss >= low_epss:
+            return (f"finding {f['id']} ({f.get('title')}) is {severity} with "
+                    f"epss_score={epss} >= {low_epss}")
+
     return None
 
 
-def clearly_low_risk(findings, low_epss):
-    for f in findings:
-        if f.get("severity") in ("Critical", "High"):
-            return False
-        if f.get("known_exploited"):
-            return False
-        if (f.get("epss_score") or 0) >= low_epss:
-            return False
-    return True
-
-
-def build_context(finding, repo, criticality, internet_facing):
-    return {
-        "title": finding.get("title"),
-        "severity": finding.get("severity"),
-        "description": (finding.get("description") or "")[:1500],
-        "component_name": finding.get("component_name"),
-        "component_version": finding.get("component_version"),
-        "epss_score": finding.get("epss_score"),
-        "epss_percentile": finding.get("epss_percentile"),
-        "known_exploited": finding.get("known_exploited"),
-        "ransomware_used": finding.get("ransomware_used"),
-        "asset": {"product_name": repo, "criticality": criticality,
-                  "role": "quarantine-image", "internet_facing": internet_facing},
-    }
-
-
 def truncate(value, limit=250):
-    # DefectDojo's DojoMeta.value is a bounded CharField — a rejection
-    # reason that joins one message per gray-zone finding (e.g. every
-    # finding timing out during an LLM outage) can trivially exceed it,
-    # which previously crashed this script with an unhandled 400 right
-    # after the actual promote/reject decision had already been made
-    # correctly. The full per-finding detail already lives in each
-    # finding's own note (see the per-finding dd_request calls above) —
-    # this field only needs to be skimmable.
+    # DefectDojo's DojoMeta.value is a bounded CharField.
     return value if len(value) <= limit else value[:limit - 3] + "..."
 
 
@@ -181,54 +153,19 @@ def main():
     print(f"{len(findings)} active findings for '{args.repo}' "
           f"(criticality={criticality}, internet_facing={internet_facing})", file=sys.stderr)
 
-    reason = hard_reject(findings, internet_facing, args.epss_hard_reject)
+    reason = find_rejection(findings, internet_facing, args.epss_hard_reject, args.epss_low)
     if reason:
-        print(f"HARD REJECT: {reason}", file=sys.stderr)
+        print(f"REJECT: {reason}", file=sys.stderr)
         set_product_metadata(args.dd_url, token, args.repo, "promotion_decision", "rejected")
         set_product_metadata(args.dd_url, token, args.repo, "promotion_reason", reason)
         print("REJECT")
         return
 
-    if clearly_low_risk(findings, args.epss_low):
-        reason = "no Critical/High findings, no known-exploited CVEs, all EPSS scores below threshold"
-        print(f"AUTO-PROMOTE: {reason}", file=sys.stderr)
-        set_product_metadata(args.dd_url, token, args.repo, "promotion_decision", "approved")
-        set_product_metadata(args.dd_url, token, args.repo, "promotion_reason", reason)
-        print("PROMOTE")
-        return
-
-    print("GRAY ZONE: deferring to AI review per finding", file=sys.stderr)
-    all_clear = True
-    reasons = []
-    for finding in findings:
-        context = build_context(finding, args.repo, criticality, internet_facing)
-        try:
-            result = ai_review_provider.review_finding(context)
-        except Exception as exc:  # noqa: BLE001 - a failed review is inconclusive, not a pass
-            print(f"finding {finding['id']}: review failed: {exc}", file=sys.stderr)
-            all_clear = False
-            reasons.append(f"finding {finding['id']}: review failed ({exc})")
-            continue
-
-        disposition, confidence, rationale = result["disposition"], result["confidence"], result["rationale"]
-        tags = [t for t in (finding.get("tags") or []) if not t.startswith("ai-review:")]
-        tags.append(f"ai-review:{disposition}:{confidence}")
-        dd_request(f"{args.dd_url}/api/v2/findings/{finding['id']}/", token,
-                   method="PATCH", data={"tags": tags})
-        dd_request(f"{args.dd_url}/api/v2/findings/{finding['id']}/notes/", token,
-                   method="POST", data={"entry": f"[Promotion review] {disposition} ({confidence} confidence): {rationale}"})
-
-        clears = disposition in ("likely_false_positive", "likely_duplicate_noise") and confidence != "low"
-        if not clears:
-            all_clear = False
-            reasons.append(f"finding {finding['id']}: {disposition} ({confidence} confidence)")
-
-    decision = "approved" if all_clear else "rejected"
-    reason = "all gray-zone findings cleared AI review" if all_clear else "; ".join(reasons)
-    print(f"{'AUTO-PROMOTE' if all_clear else 'REJECT'} (gray zone): {reason}", file=sys.stderr)
-    set_product_metadata(args.dd_url, token, args.repo, "promotion_decision", decision)
+    reason = "no KEV/ransomware match, no Critical/High finding above the EPSS threshold"
+    print(f"PROMOTE: {reason}", file=sys.stderr)
+    set_product_metadata(args.dd_url, token, args.repo, "promotion_decision", "approved")
     set_product_metadata(args.dd_url, token, args.repo, "promotion_reason", reason)
-    print("PROMOTE" if all_clear else "REJECT")
+    print("PROMOTE")
 
 
 if __name__ == "__main__":
