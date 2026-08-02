@@ -97,9 +97,21 @@ POLICY_JSON="$(python3 -c 'import json; print(json.dumps({"policy": "path \"'"$V
 curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/runner-github-app-key-read" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "$POLICY_JSON" >/dev/null
 
+# Second, separate policy (not folded into the one above) so a CI job's
+# read access to the push-quarantine robot credential is its own
+# revokable grant, distinct from the GitHub App key's — same
+# one-policy-per-purpose reasoning as every other Vault policy in this
+# repo. Needed so a workflow running on this runner can push a built
+# image to Harbor's quarantine project without a static credential ever
+# living in GitHub itself.
+REGISTRY_PUSH_KV_PATH="secret/data/registry/robot-push-quarantine"
+REGISTRY_POLICY_JSON="$(python3 -c 'import json; print(json.dumps({"policy": "path \"'"$REGISTRY_PUSH_KV_PATH"'\" {\n  capabilities = [\"read\"]\n}"}))')"
+curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/runner-registry-push-quarantine-read" \
+    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "$REGISTRY_POLICY_JSON" >/dev/null
+
 curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/runner" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
-    -d '{"token_policies": "runner-github-app-key-read", "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
+    -d '{"token_policies": "runner-github-app-key-read,runner-registry-push-quarantine-read", "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
     >/dev/null
 
 ROLE_ID="$(curl -sk "${VAULT_URL}/v1/auth/approle/role/runner/role-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \

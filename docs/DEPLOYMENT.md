@@ -1296,6 +1296,29 @@ treated that as inconclusive and rejected rather than promoting — but
 real gray-zone promotion decisions should be re-tested once the LLM
 resourcing question has an actual answer, not assumed to work from this.
 
+**The `push-quarantine` side is now real, not manual**: `secure-pipeline`
+(the GitHub repo the runner is registered against) has a
+`build-and-push.yml` workflow that builds `app/Dockerfile` and pushes the
+result to `quarantine` on every push to `main`. It fetches the
+`push-quarantine` robot's credential fresh from Vault at run time — using
+the runner's own AppRole (the same `role_id`/`secret_id` files it already
+has for its GitHub App key), scoped to a second, separate read-only policy
+(`runner-registry-push-quarantine-read`) so a compromised CI job still
+can't read anything beyond that one credential. No static registry
+credential is ever stored in GitHub.
+
+Building this surfaced a real, pre-existing bug, not something this
+change introduced: `dns01`'s zone file was stale — `vault`, `llm`, and
+`n8n` had been added to `config/dns/hosts.env` but `dns/10-install.sh` was
+never re-run afterward, so none of the three resolved from *any*
+container (confirmed on both `registry` and `runner`) even though
+`resolve_host_ip`-based scripts never noticed, since they use raw IPs, not
+DNS names. The GitHub Actions job was the first thing to actually rely on
+resolving `vault.home.arap` from inside a container, which is what caught
+it. Fixed by re-running `dns/10-install.sh`; see the new warning comment
+in `config/dns/hosts.env` — re-run that script any time this file changes
+on an already-deployed host, not just on first install.
+
 ## What's next
 
 Zones, DNS, registry, LAN ingress, the CI runner, DefectDojo, and filesystem
