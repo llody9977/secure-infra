@@ -160,6 +160,29 @@ for _ in $(seq 1 30); do
     sleep 3
 done
 
+# Harbor auto-creates a public "library" project on install — doesn't fit
+# this repo's quarantine/trusted-only model at all (a third, public,
+# unintended project would just be confusing), so remove it. Only if
+# still empty: if something's actually been pushed there, that's a sign
+# of a real, unexpected usage pattern worth looking at by hand rather than
+# silently deleting content.
+log "removing harbor's default public 'library' project, if still empty"
+incus exec "$REGISTRY_CONTAINER" -- bash -c "
+    set -e
+    PW='${HARBOR_ADMIN_PASSWORD}'
+    LIBRARY=\$(curl -sk -u \"admin:\$PW\" \"https://${REGISTRY_FQDN}/api/v2.0/projects?name=library\")
+    if [ \"\$(echo \"\$LIBRARY\" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d))')\" = \"0\" ]; then
+        exit 0
+    fi
+    LIBRARY_ID=\$(echo \"\$LIBRARY\" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0][\"project_id\"])')
+    REPO_COUNT=\$(echo \"\$LIBRARY\" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0][\"repo_count\"])')
+    if [ \"\$REPO_COUNT\" = \"0\" ]; then
+        curl -sk -f -u \"admin:\$PW\" -X DELETE \"https://${REGISTRY_FQDN}/api/v2.0/projects/\$LIBRARY_ID\"
+    else
+        echo \"WARNING: harbor's 'library' project has \$REPO_COUNT repositories — not auto-deleting, check it by hand\" >&2
+    fi
+"
+
 log "ensuring project '$REGISTRY_PROJECT' exists with an immutable-tag rule"
 incus exec "$REGISTRY_CONTAINER" -- bash -c "
     set -e
@@ -214,6 +237,26 @@ incus exec "$REGISTRY_CONTAINER" -- bash -c "
 VAULT_ADDRESS="$(resolve_host_ip vault)"
 VAULT_URL="https://${VAULT_ADDRESS}:8200"
 VAULT_ROOT_TOKEN="$(incus exec vault -- python3 -c "import json; print(json.load(open('/root/vault-init-credentials.json'))['root_token'])")"
+
+# Harbor's admin password already lives in-container (/root/harbor-admin-
+# password, 600, root-only) — this is purely additive, for a single Vault-
+# wide secrets inventory rather than credentials scattered across N
+# containers' own root filesystems with no central audit trail. Doesn't
+# change how Harbor itself boots/authenticates.
+HARBOR_ADMIN_KV_CODE="$(curl -sk -o /dev/null -w '%{http_code}' "${VAULT_URL}/v1/secret/data/registry/admin-creds" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
+if [ "$HARBOR_ADMIN_KV_CODE" != "200" ]; then
+    log "writing harbor's admin password into vault (secret/data/registry/admin-creds)"
+    python3 -c "
+import json, ssl, urllib.request
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+data = json.dumps({'data': {'username': 'admin', 'password': '${HARBOR_ADMIN_PASSWORD}'}}).encode()
+req = urllib.request.Request('${VAULT_URL}/v1/secret/data/registry/admin-creds', data=data,
+    headers={'X-Vault-Token': '${VAULT_ROOT_TOKEN}', 'Content-Type': 'application/json'}, method='POST')
+urllib.request.urlopen(req, context=ctx, timeout=30)
+"
+fi
 
 create_or_reuse_robot() {
     local robot_name="$1" permissions_json="$2"
@@ -327,6 +370,47 @@ print(json.dumps({
 }))
 ')"
 
+# --- Least-privilege Vault access for promote-image.sh/reject-image.sh,
+# which run on the HOST itself (triggered via n8n's SSH dispatcher), not
+# inside a container. They previously fetched Vault's root token directly
+# — the only place in this repo that did, since every other consumer uses
+# a policy-scoped AppRole. Fixed here: a read-only policy on exactly
+# secret/data/registry/robot-promote, and an AppRole provisioned onto the
+# host (not a container) for the deploying user, same
+# policy->AppRole->role_id/secret_id pattern as everywhere else. No role
+# for robot-pull-trusted yet — nothing consumes it (no app deployments
+# exist), so no AppRole to provision until something actually needs it.
+DEPLOY_USER="${SUDO_USER:-$USER}"
+DEPLOY_HOME="$(getent passwd "$DEPLOY_USER" | cut -d: -f6)"
+
+log "ensuring vault policy + AppRole exist for promote-image.sh/reject-image.sh"
+PROMOTE_POLICY_JSON='{"policy": "path \"secret/data/registry/robot-promote\" {\n  capabilities = [\"read\"]\n}"}'
+curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/registry-promote-read" \
+    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "$PROMOTE_POLICY_JSON" >/dev/null
+
+curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/registry-promote" \
+    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+    -d '{"token_policies": "registry-promote-read", "token_no_default_policy": true, "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
+    >/dev/null
+
+PROMOTE_ROLE_ID="$(curl -sk "${VAULT_URL}/v1/auth/approle/role/registry-promote/role-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["role_id"])')"
+
+ROLE_ID_FILE="${DEPLOY_HOME}/.vault-registry-promote-role-id"
+SECRET_ID_FILE="${DEPLOY_HOME}/.vault-registry-promote-secret-id"
+
+printf '%s' "$PROMOTE_ROLE_ID" | sudo -u "$DEPLOY_USER" tee "$ROLE_ID_FILE" >/dev/null
+sudo -u "$DEPLOY_USER" chmod 600 "$ROLE_ID_FILE"
+
+if [ -f "$SECRET_ID_FILE" ]; then
+    log "registry-promote already has a vault secret_id, skipping generation"
+else
+    PROMOTE_SECRET_ID="$(curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/registry-promote/secret-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["secret_id"])')"
+    printf '%s' "$PROMOTE_SECRET_ID" | sudo -u "$DEPLOY_USER" tee "$SECRET_ID_FILE" >/dev/null
+    sudo -u "$DEPLOY_USER" chmod 600 "$SECRET_ID_FILE"
+fi
+
 log "ensuring quarantine's scan-completed webhook targets n8n"
 incus exec "$REGISTRY_CONTAINER" -- bash -c "
     set -e
@@ -360,7 +444,7 @@ curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/harbor-pki-issue" \
 
 curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/harbor" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
-    -d '{"token_policies": "harbor-pki-issue", "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
+    -d '{"token_policies": "harbor-pki-issue", "token_no_default_policy": true, "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
     >/dev/null
 
 curl -sk -X POST "${VAULT_URL}/v1/pki/roles/harbor" \

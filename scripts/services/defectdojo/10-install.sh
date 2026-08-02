@@ -19,6 +19,7 @@ source ../../../config/common.env
 source ../../../config/networks/zones.env
 source ../../../config/dns/hosts.env
 source ../../../config/defectdojo.env
+source ../../../config/vault.env
 
 DEFECTDOJO_CONTAINER="defectdojo"
 DEFECTDOJO_ZONE="$(host_entry_for "$DEFECTDOJO_CONTAINER" | cut -d: -f1)"
@@ -50,11 +51,15 @@ for _ in $(seq 1 30); do
     sleep 2
 done
 
+defectdojo_already_installed=false
 if incus exec "$DEFECTDOJO_CONTAINER" -- test -d /opt/defectdojo; then
+    defectdojo_already_installed=true
     log "defectdojo already installed in '$DEFECTDOJO_CONTAINER', skipping install"
-    log "done. UI: https://${DEFECTDOJO_FQDN}:8443 (from inside mgmt or via ingress once added)"
-    exit 0
 fi
+
+if [ "$defectdojo_already_installed" = true ]; then
+    DD_ADMIN_PASSWORD="$(incus exec "$DEFECTDOJO_CONTAINER" -- cat /root/defectdojo-admin-password)"
+else
 
 log "installing docker + git + openssl"
 incus exec "$DEFECTDOJO_CONTAINER" -- bash -c '
@@ -163,5 +168,29 @@ echo "$DD_ADMIN_PASSWORD" > "$TMP_PW_FILE"
 incus file push "$TMP_PW_FILE" "$DEFECTDOJO_CONTAINER/root/defectdojo-admin-password"
 incus exec "$DEFECTDOJO_CONTAINER" -- chmod 600 /root/defectdojo-admin-password
 rm -f "$TMP_PW_FILE"
+
+fi  # end of "$defectdojo_already_installed" = false — fresh-install-only steps
+
+# Additive: also into Vault for a single secrets inventory, same as
+# Harbor's admin password (see registry/10-install.sh) — doesn't change
+# how DefectDojo itself boots/authenticates, which still reads the
+# in-container file.
+VAULT_ADDRESS="$(resolve_host_ip vault)"
+VAULT_URL="https://${VAULT_ADDRESS}:8200"
+VAULT_ROOT_TOKEN="$(incus exec vault -- python3 -c "import json; print(json.load(open('/root/vault-init-credentials.json'))['root_token'])")"
+DD_ADMIN_KV_CODE="$(curl -sk -o /dev/null -w '%{http_code}' "${VAULT_URL}/v1/secret/data/defectdojo/admin-creds" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
+if [ "$DD_ADMIN_KV_CODE" != "200" ]; then
+    log "writing defectdojo's admin password into vault (secret/data/defectdojo/admin-creds)"
+    python3 -c "
+import json, ssl, urllib.request
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+data = json.dumps({'data': {'username': 'admin', 'password': '${DD_ADMIN_PASSWORD}'}}).encode()
+req = urllib.request.Request('${VAULT_URL}/v1/secret/data/defectdojo/admin-creds', data=data,
+    headers={'X-Vault-Token': '${VAULT_ROOT_TOKEN}', 'Content-Type': 'application/json'}, method='POST')
+urllib.request.urlopen(req, context=ctx, timeout=30)
+"
+fi
 
 log "done. UI: https://${DEFECTDOJO_FQDN}:8443 — admin password in /root/defectdojo-admin-password inside '$DEFECTDOJO_CONTAINER' (600, root-only, never committed)"

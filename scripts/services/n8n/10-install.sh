@@ -196,6 +196,25 @@ VAULT_ADDRESS="$(resolve_host_ip vault)"
 VAULT_URL="https://${VAULT_ADDRESS}:8200"
 VAULT_ROOT_TOKEN="$(incus exec vault -- python3 -c "import json; print(json.load(open('/root/vault-init-credentials.json'))['root_token'])")"
 
+# Additive: n8n's credential encryption key already lives in-container
+# (/root/n8n-credentials.env, 600, root-only) — also written to Vault for
+# a single secrets inventory, same as Harbor's and DefectDojo's admin
+# passwords. Doesn't change what n8n's own systemd unit reads.
+N8N_KEY_KV_CODE="$(curl -sk -o /dev/null -w '%{http_code}' "${VAULT_URL}/v1/secret/data/n8n/encryption-key" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
+if [ "$N8N_KEY_KV_CODE" != "200" ]; then
+    log "writing n8n's encryption key into vault (secret/data/n8n/encryption-key)"
+    python3 -c "
+import json, ssl, urllib.request
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+data = json.dumps({'data': {'encryption_key': '${N8N_ENCRYPTION_KEY}'}}).encode()
+req = urllib.request.Request('${VAULT_URL}/v1/secret/data/n8n/encryption-key', data=data,
+    headers={'X-Vault-Token': '${VAULT_ROOT_TOKEN}', 'Content-Type': 'application/json'}, method='POST')
+urllib.request.urlopen(req, context=ctx, timeout=30)
+"
+fi
+
 log "ensuring vault policy + AppRole exist for n8n's PKI cert"
 N8N_POLICY_JSON='{"policy": "path \"pki/issue/n8n\" {\n  capabilities = [\"create\", \"update\"]\n}"}'
 curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/n8n-pki-issue" \
@@ -203,7 +222,7 @@ curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/n8n-pki-issue" \
 
 curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/n8n" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
-    -d '{"token_policies": "n8n-pki-issue", "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
+    -d '{"token_policies": "n8n-pki-issue", "token_no_default_policy": true, "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
     >/dev/null
 
 curl -sk -X POST "${VAULT_URL}/v1/pki/roles/n8n" \

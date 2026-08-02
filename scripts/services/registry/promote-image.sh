@@ -24,9 +24,21 @@ TRUSTED_PROJECT="trusted"
 
 VAULT_ADDRESS="$(resolve_host_ip vault)"
 VAULT_URL="https://${VAULT_ADDRESS}:8200"
-VAULT_ROOT_TOKEN="$(incus exec vault -- python3 -c "import json; print(json.load(open('/root/vault-init-credentials.json'))['root_token'])")"
 
-ROBOT_JSON="$(curl -sk "${VAULT_URL}/v1/secret/data/registry/robot-promote" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
+# AppRole-scoped read (registry-promote-read: exactly secret/data/registry/
+# robot-promote, nothing else), not the root token — this used to fetch
+# the root token directly, the one place in this repo that did; fixed to
+# match every other Vault consumer's least-privilege pattern. See
+# registry/10-install.sh's "Least-privilege Vault access for promote-
+# image.sh/reject-image.sh" section for how this role/policy is provisioned.
+ROLE_ID="$(cat "${HOME}/.vault-registry-promote-role-id")"
+SECRET_ID="$(cat "${HOME}/.vault-registry-promote-secret-id")"
+VAULT_TOKEN="$(curl -sk -X POST "${VAULT_URL}/v1/auth/approle/login" \
+    -d "{\"role_id\":\"${ROLE_ID}\",\"secret_id\":\"${SECRET_ID}\"}" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["auth"]["client_token"])')"
+[ -n "$VAULT_TOKEN" ] && [ "$VAULT_TOKEN" != "null" ] || { echo "promote-image.sh: vault auth failed" >&2; exit 1; }
+
+ROBOT_JSON="$(curl -sk "${VAULT_URL}/v1/secret/data/registry/robot-promote" -H "X-Vault-Token: ${VAULT_TOKEN}")"
 ROBOT_NAME="$(echo "$ROBOT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["name"])')"
 ROBOT_SECRET="$(echo "$ROBOT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["secret"])')"
 

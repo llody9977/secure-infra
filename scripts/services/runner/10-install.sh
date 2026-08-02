@@ -111,7 +111,7 @@ curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/runner-registry-push-quarantin
 
 curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/runner" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
-    -d '{"token_policies": "runner-github-app-key-read,runner-registry-push-quarantine-read", "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
+    -d '{"token_policies": "runner-github-app-key-read,runner-registry-push-quarantine-read", "token_no_default_policy": true, "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
     >/dev/null
 
 ROLE_ID="$(curl -sk "${VAULT_URL}/v1/auth/approle/role/runner/role-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
