@@ -28,6 +28,7 @@ config/
   vault.env                # Vault version pin + Shamir key-shares/threshold + KV mount path
   llm.env                  # Ollama version pin + model tag for the AI-review pipeline
   n8n.env                  # n8n version pin + digest
+  app_criticality.env      # per-app criticality + internet-facing flag for the promotion pipeline
   scanning.env             # Trivy version pin + which containers get scanned
 scripts/
   services/
@@ -38,7 +39,13 @@ scripts/
     dns/
       10-install.sh         # generate BIND9 config from config/*, stand up the DNS container
     registry/
-      10-install.sh         # stand up the single Harbor registry (with Trivy) in cicd-trusted
+      10-install.sh                 # stand up Harbor (with Trivy) in cicd-trusted: quarantine + trusted projects, RBAC robots
+      26-scan-quarantine-image.sh   # trivy-scan a quarantine artifact by reference, enrich, import into DefectDojo
+      30-evaluate-promotion.py      # decide promote/reject: hard-reject/auto-promote thresholds, else AI review
+      30-evaluate-promotion.sh      # wraps the above with DefectDojo/LLM config resolution
+      promote-image.sh              # copy quarantine/<repo:tag> -> trusted, using the 'promote' robot's Vault creds
+      reject-image.sh               # delete a rejected artifact from quarantine
+      n8n-dispatch.sh                # n8n's forced-command target: allow-lists run-all/scan/evaluate/promote/reject
     ingress/
       10-install.sh         # the one LAN-facing container: TCP passthrough (443) + local DNS override (53)
     runner/

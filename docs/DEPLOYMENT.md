@@ -17,12 +17,19 @@ host, a VM, whatever `config/` currently points at (see
   generated fresh from `config/*` on every run, not committed as a static
   per-domain file.
 - A single Harbor registry (`registry`, with Trivy scanning) in
-  `cicd-trusted`, project `trusted` with an immutable-tag rule. This is the
-  only registry in the architecture — nothing is pushed here until it's
-  already passed the CI gate (build → scan → push, never push → promote),
-  so presence in the registry means approved. The `cicd-quarantine` zone is
-  reserved for a future ingestion runner that pulls and scans *external*
-  vendor content before it's allowed to reach this same registry.
+  `cicd-trusted`, split into two projects rather than two separate Harbor
+  instances: `quarantine` (mutable — where freshly-built images land
+  first) and `trusted` (immutable-tag rule, "prevent vulnerable images
+  from running" enabled). Presence in `trusted` means approved — nothing
+  is ever pushed there directly, only copied in by the promotion pipeline
+  after scanning/enrichment/risk-evaluation clears it. Three Harbor robot
+  accounts, each scoped to exactly one capability (push-quarantine,
+  promote, pull-trusted), with secrets pushed straight into Vault — see
+  "Note on the quarantine->trusted promotion pipeline" below for the full
+  design. The `cicd-quarantine` *network zone* is a separate, still-unused
+  reservation for a future external-vendor ingestion runner — not to be
+  confused with the `quarantine` Harbor *project*, which is in active use
+  today inside `cicd-trusted`.
 - An `ingress` container: the only thing in this architecture with a foot on
   the physical LAN, running two small single-purpose services. nginx does
   plain TCP passthrough on a single port 443 (no TLS termination — clients
@@ -84,13 +91,15 @@ host, a VM, whatever `config/` currently points at (see
   exposed through `ingress` like every other service. See "Note on the
   local LLM" below for real measured throughput on this hardware and why
   the model ended up smaller than first planned.
-- n8n (`n8n`) in `mgmt`: orchestrates the scan pipeline on a schedule,
-  chosen over a bare systemd timer for its execution audit trail and GUI
-  to extend later. Installed natively via npm (no Docker needed for a
-  pure Node.js app), reachable internally on `mgmt:5678` and exposed
-  through `ingress`. Reaches this NUC host over SSH using a key whose
+- n8n (`n8n`) in `mgmt`: orchestrates the scan pipeline on a schedule and
+  the quarantine->trusted image promotion pipeline on a webhook, chosen
+  over a bare systemd timer for its execution audit trail and GUI to
+  extend later. Installed natively via npm (no Docker needed for a pure
+  Node.js app), reachable internally on `mgmt:5678` and exposed through
+  `ingress`. Reaches this NUC host over SSH using a key whose
   `authorized_keys` entry is a forced command — it can run *only*
-  `scripts/services/scanning/run-all.sh`, nothing else. See "Note on n8n"
+  `scripts/services/registry/n8n-dispatch.sh`, which itself allow-lists a
+  small fixed grammar of pipeline actions, nothing else. See "Note on n8n"
   below for the full design and a real TLS/SNI-routing gap caught before
   it became a deployed bug.
 - Trivy filesystem scanning (`scripts/services/scanning/`) across every
@@ -147,9 +156,9 @@ sudo ./incus/10-install.sh
 
 ./incus/20-create-networks.sh
 ./dns/10-install.sh
-./registry/10-install.sh
-./defectdojo/10-install.sh
 ./vault/10-install.sh    # save the root token + unseal key(s) it prints — see "Note on Vault"
+./registry/10-install.sh # must run after vault/10-install.sh: pushes robot secrets into Vault
+./defectdojo/10-install.sh
 
 # Runner: create the GitHub App first (see "Setting up the CI runner's
 # GitHub App" below), then copy its private key onto this host before
@@ -159,7 +168,7 @@ sudo ./incus/10-install.sh
 ./runner/10-install.sh
 
 ./llm/10-install.sh       # pulls a multi-GB model on first run — takes a while
-./n8n/10-install.sh       # orchestrates the scan pipeline on a schedule — see "Note on n8n"
+./n8n/10-install.sh       # orchestrates the scan pipeline + image promotion — see "Note on n8n"
 ./ingress/10-install.sh   # only if you want registry/defectdojo/vault/llm/n8n reachable from the LAN
 ./scanning/10-install-trivy.sh
 ./scanning/20-scan-and-import.sh
@@ -167,6 +176,14 @@ sudo ./incus/10-install.sh
 ./scanning/30-enrich-findings.sh
 ./scanning/40-ai-review.sh   # optional — reviews Critical/High findings with the local LLM
 # or run all four scan steps in order: ./scanning/run-all.sh (what n8n's scheduled workflow calls)
+
+# Quarantine->trusted image promotion (see "Note on the quarantine->trusted
+# promotion pipeline"): normally driven by n8n via a webhook, but each
+# stage can be run by hand too, e.g. after a manual test push:
+#   docker push <robot-push-quarantine-creds>@registry.<domain>/quarantine/<app>:<tag>
+./registry/26-scan-quarantine-image.sh <app>:<tag>
+./registry/30-evaluate-promotion.sh <app>:<tag>   # prints PROMOTE or REJECT
+./registry/promote-image.sh <app>:<tag>           # or ./registry/reject-image.sh <app>:<tag>
 ```
 
 All of these are idempotent — re-running them after editing `config/` picks
@@ -1111,14 +1128,21 @@ logic inside a container that has no `incus` access at all. The key n8n
 uses for this is scoped as narrowly as Vault's AppRole credentials were:
 a dedicated ed25519 keypair, installed in the deploying user's
 `authorized_keys` with a **forced command** —
-`command="cd .../scanning && ./run-all.sh",no-port-forwarding,
-no-X11-forwarding,no-agent-forwarding,no-pty` — so that key can run
-*only* `run-all.sh`, regardless of what command is actually requested
-over that connection. Even if n8n's container or its stored credential
-were ever compromised, this key can't be used for anything else on the
-host. Verified the keypair itself is internally consistent
-(`ssh-keygen -y` on the private key matches the pushed public key) before
-trusting the mechanism.
+`command="<repo>/scripts/services/registry/n8n-dispatch.sh",
+no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty` — so
+that key can only ever run `n8n-dispatch.sh`, regardless of what command
+is actually requested over that connection. The dispatcher itself then
+allow-lists a small, fixed grammar (`run-all` | `scan-quarantine <ref>` |
+`evaluate-promotion <ref>` | `promote <ref>` | `reject <ref>`, each
+`<ref>` validated against Harbor's own repo/tag character set before
+being handed to anything) — this started as a forced-command pointing
+directly at `run-all.sh` and was widened to a dispatcher once n8n needed
+to trigger more than one action (the quarantine->trusted promotion
+pipeline below), without loosening what the key can actually do. Even if
+n8n's container or its stored credential were ever compromised, this key
+still can't run anything outside that grammar. Verified the keypair
+itself is internally consistent (`ssh-keygen -y` on the private key
+matches the pushed public key) before trusting the mechanism.
 
 **A real gap found before it caused a real problem**: n8n doesn't
 terminate TLS by default (plain HTTP), but `ingress`'s SNI-based routing
@@ -1147,12 +1171,130 @@ one-time step.
 # verify n8n is healthy
 curl -sk https://<n8n-address>:5678/healthz
 
-# open the UI (create the owner account on first visit), then build:
-#   Schedule Trigger (e.g. daily) -> SSH node
+# open the UI (create the owner account on first visit), then build TWO workflows:
+
+#  1) Schedule Trigger (e.g. daily) -> SSH node
 #     host: <nuc-lan-ip>, user: <deploying user>, key: /var/lib/n8n/.ssh/id_ed25519
-#     (no command needed — the forced-command runs run-all.sh automatically
-#     regardless of what the SSH node sends)
+#     command: run-all
+
+#  2) Webhook Trigger (path: quarantine-scan — this is what Harbor's
+#     per-project webhook, configured by registry/10-install.sh, POSTs to
+#     on every scan) -> SSH "scan-quarantine <ref>" -> SSH
+#     "evaluate-promotion <ref>" -> IF (stdout == "PROMOTE"): SSH
+#     "promote <ref>", ELSE: SSH "reject <ref>" — see "Note on the
+#     quarantine->trusted promotion pipeline" below for what each stage does
 ```
+
+## Note on the quarantine->trusted promotion pipeline
+
+A second Harbor instance dedicated to untrusted ingestion was considered
+and explicitly rejected: it would have doubled Harbor's real resource cost
+(4 CPU/8GiB per instance) for isolation Harbor's own project-scoped RBAC
+already provides inside one instance. Instead, `registry/10-install.sh` now
+creates two projects — `quarantine` (mutable, where freshly-built images
+land first) and `trusted` (immutable, only ever populated by this
+pipeline's own promote step) — plus three robot accounts, each scoped to
+exactly one capability: `push-quarantine` (push+pull on `quarantine` only,
+for whatever CI/ingestion pipeline eventually builds images),  `promote`
+(pull `quarantine`, push+delete `trusted` — used only by
+`promote-image.sh`), and `pull-trusted` (pull-only on `trusted` — this is
+the actual enforcement mechanism: a real workload deployment authenticates
+as this identity, and it cannot see `quarantine` at all, so "only approved
+images can be used" is a Harbor-enforced fact, not a naming convention).
+All three robot secrets are generated once by Harbor and pushed straight
+into Vault (`secret/data/registry/robot-<name>`), never written to disk on
+the NUC — same pattern as the runner's GitHub App key.
+
+**The pipeline, end to end**: a `SCANNING_COMPLETED`/`SCANNING_FAILED`
+webhook on the `quarantine` project (Harbor scans everything pushed there
+automatically, same built-in Trivy adapter used everywhere else) fires to
+n8n, which then walks four stages via its SSH dispatcher (see "Note on
+n8n" above):
+
+1. **`26-scan-quarantine-image.sh <repo:tag>`** — runs `trivy image`
+   against the Harbor reference directly (no local Docker daemon needed —
+   Trivy can scan any OCI registry reference given credentials), imports
+   into DefectDojo as its own product, then enriches it with the exact
+   same EPSS/KEV/ransomware pipeline (`enrich_findings.py`, unmodified)
+   used for every other scan in this repo. Criticality comes from the new
+   `config/app_criticality.env` (mirrors `ASSET_METADATA`'s format:
+   `app-name:criticality:internet_facing`) — an app not listed there
+   defaults to `medium:false` with a logged warning, so a missing entry is
+   visible rather than silently mis-trusted.
+
+2. **`30-evaluate-promotion.py`** (via its `.sh` wrapper) — decides
+   promote or reject:
+   - **Hard reject, never overridden by the AI review**: any finding with
+     `known_exploited` AND `ransomware_used`, or a Critical finding with
+     `epss_score >= PROMOTION_EPSS_HARD_REJECT` (0.50) on an
+     `internet_facing=true` app.
+   - **Auto-promote, skips AI review entirely**: no Critical/High
+     findings, no `known_exploited`, every `epss_score` below
+     `PROMOTION_EPSS_LOW` (0.10).
+   - **Gray zone**: every remaining finding gets reviewed by
+     `ai_review_provider.py` — the exact same reviewer, same
+     disposition/confidence contract, already used for Critical/High
+     finding triage (`40-ai-review.py`), reused unmodified. A finding
+     "clears" only if its disposition is `likely_false_positive` or
+     `likely_duplicate_noise` AND confidence is not `low` — a
+     low-confidence or `needs_more_info` verdict is treated as
+     inconclusive, which rejects. The image promotes only if every
+     gray-zone finding clears. **This is a fully automated decision — no
+     human approval gate** — confirmed explicitly with the user before
+     building this: the AI review's verdict is acted on directly, the same
+     tradeoff already accepted for the false-positive auto-marking in
+     `40-ai-review.py`, just extended to a higher-stakes decision (image
+     trust, not just finding status).
+   - Every decision is written back to DefectDojo as product metadata
+     (`promotion_decision`, `promotion_reason`) so "why was this promoted"
+     is always answerable later, and prints exactly `PROMOTE` or `REJECT`
+     for the dispatcher to act on.
+
+3. **`promote-image.sh <repo:tag>`** — copies `quarantine/<repo:tag>` to
+   `trusted/<repo:tag>` via Harbor's artifact-copy API using the `promote`
+   robot's Vault-stored credentials, then deletes the quarantine copy so
+   there's exactly one place the real artifact lives.
+
+4. **`reject-image.sh <repo:tag>`** — deletes the artifact from
+   `quarantine`. The rejection reason already lives in DefectDojo from
+   stage 2.
+
+Harbor's project-level **"prevent vulnerable images from running"** is
+also enabled on `trusted` (severity: critical) as a defense-in-depth
+backstop, in case anything is ever copied in outside this pipeline.
+**Observed during testing**: this gate is Harbor's own native Trivy scan
+against a blunt CVSS-severity threshold, entirely independent of this
+pipeline's own EPSS/KEV-aware evaluation — an image `30-evaluate-
+promotion.py` approves can still get a `412 Precondition Failed` on
+`docker pull` if Harbor's own scanner separately flags a Critical CVE
+(confirmed with a real alpine-based test image). This is intentional
+defense-in-depth, not a bug, but it means the two gates can disagree —
+"promoted" and "actually pullable" aren't quite the same guarantee.
+
+Also confirmed directly against the live deployment: `pull-trusted`'s
+credentials authenticate successfully and can reach `trusted` (subject to
+the gate above), and are cleanly refused (`401`, not the `412` above — a
+different failure mode entirely) when attempting to reach `quarantine` —
+the RBAC boundary this whole design depends on actually holds, not just
+in the permissions JSON.
+
+No real CI/ingestion pipeline exists yet to populate `quarantine`
+organically — this was built and tested with a manually pushed image
+(`docker tag` + push using the `push-quarantine` robot's credentials).
+Whatever eventually builds application images should push using that
+robot account, and real workload deployments should pull using
+`pull-trusted` — never the Harbor admin account for either.
+
+**AI-review-dependent testing was deliberately deferred**: the local
+LLM's request queue was found jammed during this build (Ollama's `-np 1`
+single-slot serving means a client-side timeout doesn't cancel the
+still-running server-side generation, so abandoned requests pile up
+faster than new ones can be served — see "Note on the local LLM"). The
+gray-zone path's logic was still verified correct under this condition:
+every finding review failed with `timed out`, and the evaluator correctly
+treated that as inconclusive and rejected rather than promoting — but
+real gray-zone promotion decisions should be re-tested once the LLM
+resourcing question has an actual answer, not assumed to work from this.
 
 ## What's next
 

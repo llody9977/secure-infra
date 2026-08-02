@@ -168,17 +168,24 @@ fi
 N8N_PUBKEY="$(incus exec "$N8N_CONTAINER" -- cat /var/lib/n8n/.ssh/id_ed25519.pub)"
 DEPLOY_USER="${SUDO_USER:-$USER}"
 DEPLOY_HOME="$(getent passwd "$DEPLOY_USER" | cut -d: -f6)"
-RUN_ALL_PATH="${DEPLOY_HOME}/secure-infra/scripts/services/scanning/run-all.sh"
-FORCED_COMMAND="command=\"cd ${DEPLOY_HOME}/secure-infra/scripts/services/scanning && ./run-all.sh\",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty"
+DISPATCH_PATH="${DEPLOY_HOME}/secure-infra/scripts/services/registry/n8n-dispatch.sh"
+FORCED_COMMAND="command=\"${DISPATCH_PATH}\",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty"
 AUTHORIZED_KEYS="${DEPLOY_HOME}/.ssh/authorized_keys"
 
-if sudo -u "$DEPLOY_USER" grep -qF "n8n@n8n" "$AUTHORIZED_KEYS" 2>/dev/null; then
-    log "n8n's key already in ${AUTHORIZED_KEYS}, skipping"
-else
-    log "adding n8n's public key to ${AUTHORIZED_KEYS} (forced-command: run-all.sh only)"
-    echo "${FORCED_COMMAND} ${N8N_PUBKEY}" | sudo -u "$DEPLOY_USER" tee -a "$AUTHORIZED_KEYS" >/dev/null
+# Unconditional remove-then-add, same idempotent pattern used for the ACL
+# rules in incus/20-create-networks.sh — not a conditional skip, so a
+# redeploy always picks up a changed dispatcher path or grammar instead of
+# leaving a stale forced-command in place (this line changed once already:
+# it used to point straight at run-all.sh before the promotion pipeline
+# needed n8n to trigger more than one action).
+log "ensuring n8n's public key is in ${AUTHORIZED_KEYS} (forced-command: n8n-dispatch.sh only)"
+if [ -f "$AUTHORIZED_KEYS" ]; then
+    sudo -u "$DEPLOY_USER" grep -vF "n8n@n8n" "$AUTHORIZED_KEYS" > "${AUTHORIZED_KEYS}.tmp" || true
+    sudo -u "$DEPLOY_USER" mv "${AUTHORIZED_KEYS}.tmp" "$AUTHORIZED_KEYS"
 fi
+echo "${FORCED_COMMAND} ${N8N_PUBKEY}" | sudo -u "$DEPLOY_USER" tee -a "$AUTHORIZED_KEYS" >/dev/null
 
 log "done. n8n API: ${N8N_URL}  (expose via ingress for the UI — see ingress/10-install.sh)"
 log "first run: open the UI, create the owner account (n8n has no default admin — you set it up), then build:"
-log "  Schedule Trigger -> SSH node (host=$(host_lan_ip 2>/dev/null || echo '<nuc-lan-ip>'), user=${DEPLOY_USER}, key=/var/lib/n8n/.ssh/id_ed25519) -> command: (none needed, forced-command runs run-all.sh automatically)"
+log "  1) Schedule Trigger -> SSH node (host=$(host_lan_ip 2>/dev/null || echo '<nuc-lan-ip>'), user=${DEPLOY_USER}, key=/var/lib/n8n/.ssh/id_ed25519) -> command: run-all"
+log "  2) Webhook Trigger (path: quarantine-scan, from Harbor's per-project webhook) -> SSH \"scan-quarantine <ref>\" -> SSH \"evaluate-promotion <ref>\" -> IF promote: SSH \"promote <ref>\", ELSE: SSH \"reject <ref>\" — see docs/DEPLOYMENT.md's Note on the quarantine->trusted promotion pipeline"

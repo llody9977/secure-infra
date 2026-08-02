@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 # Stands up the single Harbor registry (with Trivy scanning) inside
-# cicd-trusted. This is the ONLY registry in the architecture: nothing is
-# ever pushed here until it has already passed the CI gate (build, scan,
-# then push — never push-then-promote), so "present in the registry" means
-# "approved". config/dns/hosts.env places it; nothing here should need
-# editing to retarget to a different domain/subnet plan.
+# cicd-trusted, split into two projects that express a push-then-promote
+# model within ONE Harbor instance rather than running two separate
+# registries (considered and rejected as unnecessary cost/complexity for
+# isolation Harbor's own project-scoped RBAC already gives you):
+#   - `quarantine` — where freshly-built images land first. Mutable.
+#   - `trusted`    — only ever receives images copied in by the promotion
+#     pipeline (scripts/services/registry/promote-image.sh) after the
+#     scanning/enrichment/risk-evaluation steps clear them. Immutable tags,
+#     "prevent vulnerable images from running" enabled as a backstop.
+# "Present in trusted" means "approved" — nothing is ever pushed there
+# directly. config/dns/hosts.env places this container; nothing here
+# should need editing to retarget to a different domain/subnet plan.
 set -euo pipefail
 exec </dev/null   # never block on stdin — some remote-exec transports don't inherit /dev/null reliably
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -22,9 +29,11 @@ HARBOR_URL="https://github.com/goharbor/harbor/releases/download/${HARBOR_VERSIO
 
 REGISTRY_CONTAINER="registry"
 REGISTRY_PROJECT="trusted"
+QUARANTINE_PROJECT="quarantine"
 REGISTRY_ZONE="$(host_entry_for "$REGISTRY_CONTAINER" | cut -d: -f1)"
 REGISTRY_ADDRESS="$(resolve_host_ip "$REGISTRY_CONTAINER")"
 REGISTRY_FQDN="registry.${DOMAIN}"
+N8N_FQDN="n8n.${DOMAIN}"
 
 if container_exists "$REGISTRY_CONTAINER"; then
     log "container '$REGISTRY_CONTAINER' already exists, skipping create"
@@ -168,4 +177,167 @@ incus exec "$REGISTRY_CONTAINER" -- bash -c "
     fi
 "
 
+log "ensuring project '$QUARANTINE_PROJECT' exists (mutable — candidate images pending promotion)"
+incus exec "$REGISTRY_CONTAINER" -- bash -c "
+    set -e
+    PW='${HARBOR_ADMIN_PASSWORD}'
+    if ! curl -sk -u \"admin:\$PW\" \"https://${REGISTRY_FQDN}/api/v2.0/projects?name=${QUARANTINE_PROJECT}\" | grep -q project_id; then
+        curl -sk -f -u \"admin:\$PW\" -X POST \"https://${REGISTRY_FQDN}/api/v2.0/projects\" \
+          -H 'Content-Type: application/json' \
+          -d '{\"project_name\": \"${QUARANTINE_PROJECT}\", \"metadata\": {\"public\": \"false\"}}'
+    fi
+"
+
+log "enabling 'prevent vulnerable images from running' on '$REGISTRY_PROJECT' (defense-in-depth backstop)"
+incus exec "$REGISTRY_CONTAINER" -- bash -c "
+    set -e
+    PW='${HARBOR_ADMIN_PASSWORD}'
+    PROJECT_ID=\$(curl -sk -u \"admin:\$PW\" \"https://${REGISTRY_FQDN}/api/v2.0/projects?name=${REGISTRY_PROJECT}\" \
+        | python3 -c 'import sys,json; print(json.load(sys.stdin)[0][\"project_id\"])')
+    curl -sk -f -u \"admin:\$PW\" -X PUT \"https://${REGISTRY_FQDN}/api/v2.0/projects/\$PROJECT_ID\" \
+      -H 'Content-Type: application/json' \
+      -d '{\"metadata\": {\"prevent_vul\": \"true\", \"severity\": \"critical\"}}'
+"
+
+# --- RBAC: three robot accounts, each scoped to exactly one capability, so
+# "only approved images can be used" is enforced by Harbor itself (a
+# workload authenticating as pull-trusted literally cannot see quarantine),
+# not just by convention. Secrets are generated once by Harbor and never
+# retrievable again, so each is pushed straight into Vault (mirrors the
+# AppRole-per-consumer pattern used for the runner's GitHub App key) —
+# never written to disk on the NUC or committed to the repo. Idempotency is
+# keyed on "is the secret already in Vault", not "does the robot already
+# exist in Harbor": if a prior run created the Harbor robot but crashed
+# before the secret reached Vault, that secret is gone forever, so the
+# stale robot is deleted and recreated fresh rather than left orphaned.
+VAULT_ADDRESS="$(resolve_host_ip vault)"
+VAULT_URL="https://${VAULT_ADDRESS}:8200"
+VAULT_ROOT_TOKEN="$(incus exec vault -- python3 -c "import json; print(json.load(open('/root/vault-init-credentials.json'))['root_token'])")"
+
+create_or_reuse_robot() {
+    local robot_name="$1" permissions_json="$2"
+    local vault_kv_path="secret/data/registry/robot-${robot_name}"
+
+    local http_code
+    http_code="$(curl -sk -o /dev/null -w '%{http_code}' "${VAULT_URL}/v1/${vault_kv_path}" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
+    if [ "$http_code" = "200" ]; then
+        log "robot '$robot_name' secret already in vault, skipping"
+        return
+    fi
+
+    log "creating harbor robot '$robot_name'"
+    incus exec "$REGISTRY_CONTAINER" -- bash -c "
+        set -e
+        PW='${HARBOR_ADMIN_PASSWORD}'
+        # Harbor's own \`q=name%3D...\` filter matches against the full
+        # robot\$-prefixed name (project-level ones are further prefixed
+        # \"robot\$<project>+<name>\"), not the short name given at
+        # creation — confirmed against the live API that a query for the
+        # short name alone returns nothing even when the robot exists.
+        # Listing everything and matching client-side avoids relying on
+        # that filter's exact matching semantics.
+        EXISTING_ID=\$(curl -sk -u \"admin:\$PW\" \"https://${REGISTRY_FQDN}/api/v2.0/robots\" \
+            | python3 -c 'import json,sys
+robots = json.load(sys.stdin)
+name = \"${robot_name}\"
+for r in robots:
+    short = r[\"name\"].split(\"+\")[-1].removeprefix(\"robot\$\")
+    if short == name:
+        print(r[\"id\"]); break')
+        if [ -n \"\$EXISTING_ID\" ]; then
+            curl -sk -u \"admin:\$PW\" -X DELETE \"https://${REGISTRY_FQDN}/api/v2.0/robots/\$EXISTING_ID\" >/dev/null
+        fi
+        curl -sk -f -u \"admin:\$PW\" -X POST \"https://${REGISTRY_FQDN}/api/v2.0/robots\" \
+          -H 'Content-Type: application/json' \
+          -d '${permissions_json}' \
+          -o /tmp/robot-${robot_name}.json
+    "
+    ROBOT_SECRET="$(incus exec "$REGISTRY_CONTAINER" -- python3 -c "import json; print(json.load(open('/tmp/robot-${robot_name}.json'))['secret'])")"
+    ROBOT_FULL_NAME="$(incus exec "$REGISTRY_CONTAINER" -- python3 -c "import json; print(json.load(open('/tmp/robot-${robot_name}.json'))['name'])")"
+    incus exec "$REGISTRY_CONTAINER" -- rm -f "/tmp/robot-${robot_name}.json"
+
+    log "writing robot '$robot_name' secret into vault (${vault_kv_path})"
+    python3 -c "
+import json, ssl, urllib.request
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+data = json.dumps({'data': {'name': '${ROBOT_FULL_NAME}', 'secret': '${ROBOT_SECRET}'}}).encode()
+req = urllib.request.Request('${VAULT_URL}/v1/${vault_kv_path}', data=data,
+    headers={'X-Vault-Token': '${VAULT_ROOT_TOKEN}', 'Content-Type': 'application/json'}, method='POST')
+urllib.request.urlopen(req, context=ctx, timeout=30)
+"
+}
+
+create_or_reuse_robot "push-quarantine" "$(python3 -c '
+import json
+print(json.dumps({
+    "name": "push-quarantine", "duration": -1, "level": "project",
+    "permissions": [{
+        "kind": "project", "namespace": "'"${QUARANTINE_PROJECT}"'",
+        "access": [
+            {"resource": "repository", "action": "push"},
+            {"resource": "repository", "action": "pull"},
+            {"resource": "tag", "action": "create"},
+            {"resource": "artifact", "action": "read"},
+        ],
+    }],
+}))
+')"
+
+# "promote" must be a system-level robot, not project-level: Harbor's
+# project-level robots are confined to exactly one project namespace by
+# design (confirmed against the live API — a project-level robot with two
+# project entries in `permissions` is rejected outright with "bad request
+# permission"; the identical payload succeeds once `level` is "system").
+# System-level is the only way to express "pull from one project, push to
+# another" in a single robot account.
+#
+# Also needs artifact:create on the destination project specifically —
+# Harbor's artifact-copy endpoint (what promote-image.sh calls) is a
+# distinct code path from a normal `docker push`, and confirmed by testing
+# directly against the live API that repository:push/pull + tag:create
+# alone gets FORBIDDEN on this endpoint even though those are exactly what
+# a real `docker push` needs (verified with push-quarantine's robot).
+create_or_reuse_robot "promote" "$(python3 -c '
+import json
+print(json.dumps({
+    "name": "promote", "duration": -1, "level": "system",
+    "permissions": [
+        {"kind": "project", "namespace": "'"${QUARANTINE_PROJECT}"'",
+         "access": [{"resource": "repository", "action": "pull"}, {"resource": "artifact", "action": "read"},
+                    {"resource": "artifact", "action": "delete"}]},
+        {"kind": "project", "namespace": "'"${REGISTRY_PROJECT}"'",
+         "access": [{"resource": "repository", "action": "push"}, {"resource": "repository", "action": "pull"},
+                    {"resource": "tag", "action": "create"}, {"resource": "artifact", "action": "read"},
+                    {"resource": "artifact", "action": "create"}]},
+    ],
+}))
+')"
+
+create_or_reuse_robot "pull-trusted" "$(python3 -c '
+import json
+print(json.dumps({
+    "name": "pull-trusted", "duration": -1, "level": "project",
+    "permissions": [{
+        "kind": "project", "namespace": "'"${REGISTRY_PROJECT}"'",
+        "access": [{"resource": "repository", "action": "pull"}, {"resource": "artifact", "action": "read"}],
+    }],
+}))
+')"
+
+log "ensuring quarantine's scan-completed webhook targets n8n"
+incus exec "$REGISTRY_CONTAINER" -- bash -c "
+    set -e
+    PW='${HARBOR_ADMIN_PASSWORD}'
+    QUARANTINE_ID=\$(curl -sk -u \"admin:\$PW\" \"https://${REGISTRY_FQDN}/api/v2.0/projects?name=${QUARANTINE_PROJECT}\" \
+        | python3 -c 'import sys,json; print(json.load(sys.stdin)[0][\"project_id\"])')
+    if ! curl -sk -u \"admin:\$PW\" \"https://${REGISTRY_FQDN}/api/v2.0/projects/\$QUARANTINE_ID/webhook/policies\" | grep -q quarantine-scan; then
+        curl -sk -f -u \"admin:\$PW\" -X POST \"https://${REGISTRY_FQDN}/api/v2.0/projects/\$QUARANTINE_ID/webhook/policies\" \
+          -H 'Content-Type: application/json' \
+          -d '{\"name\": \"quarantine-scan\", \"enabled\": true, \"event_types\": [\"SCANNING_COMPLETED\", \"SCANNING_FAILED\"], \"targets\": [{\"type\": \"http\", \"address\": \"https://${N8N_FQDN}/webhook/quarantine-scan\", \"skip_cert_verify\": true}]}'
+    fi
+"
+
 log "done. Harbor UI: https://${REGISTRY_FQDN} — admin password in /root/harbor-admin-password inside '$REGISTRY_CONTAINER' (600, root-only, never committed)"
+log "robot credentials (push-quarantine, promote, pull-trusted) are in Vault at secret/data/registry/robot-<name> — never on disk here"
