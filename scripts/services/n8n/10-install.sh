@@ -108,6 +108,41 @@ else
     incus exec "$N8N_CONTAINER" -- bash -c 'chown n8n:n8n /var/lib/n8n/tls/n8n.* && chmod 640 /var/lib/n8n/tls/n8n.key'
 fi
 
+# Pre-provisions the instance owner from env vars instead of leaving the
+# in-browser first-run setup screen as a manual step — documented,
+# supported mechanism since n8n v2.17.0 (this repo pins ${N8N_VERSION}),
+# confirmed against n8n's own official docs before relying on it. Only
+# takes effect while no owner exists yet (the same one-time-bootstrap
+# behavior GF_SECURITY_ADMIN_PASSWORD-style env vars have in every other
+# tool that supports this pattern) — safe to leave permanently set in the
+# unit rather than needing to strip it out after first boot.
+N8N_ADMIN_CREDS_FILE="/root/n8n-admin-credentials.env"
+if incus exec "$N8N_CONTAINER" -- test -f "$N8N_ADMIN_CREDS_FILE"; then
+    log "n8n owner credentials already generated, reusing from $N8N_ADMIN_CREDS_FILE"
+else
+    log "generating n8n's owner account credentials (no default — n8n has none built in)"
+    N8N_ADMIN_PASSWORD="$(incus exec "$N8N_CONTAINER" -- bash -c "openssl rand -base64 24 | tr -d '=+/'")"
+    # Uses n8n's OWN bundled bcryptjs (not an external tool like htpasswd)
+    # so the hash is guaranteed to be in exactly the format n8n's own
+    # login code verifies against — no risk of a subtly incompatible
+    # bcrypt variant (e.g. \$2y\$ vs \$2b\$) from a different generator.
+    N8N_ADMIN_PASSWORD_HASH="$(incus exec "$N8N_CONTAINER" -- node -e "
+        const bcrypt = require('/usr/local/lib/node_modules/n8n/node_modules/bcryptjs');
+        process.stdout.write(bcrypt.hashSync(process.argv[1], 10));
+    " "$N8N_ADMIN_PASSWORD")"
+    TMP_N8N_CREDS="$(mktemp)"
+    {
+        echo "N8N_ADMIN_EMAIL=admin@${DOMAIN}"
+        echo "N8N_ADMIN_PASSWORD=${N8N_ADMIN_PASSWORD}"
+        echo "N8N_ADMIN_PASSWORD_HASH=${N8N_ADMIN_PASSWORD_HASH}"
+    } > "$TMP_N8N_CREDS"
+    incus file push "$TMP_N8N_CREDS" "$N8N_CONTAINER$N8N_ADMIN_CREDS_FILE"
+    incus exec "$N8N_CONTAINER" -- chmod 600 "$N8N_ADMIN_CREDS_FILE"
+    rm -f "$TMP_N8N_CREDS"
+fi
+N8N_ADMIN_EMAIL="$(incus exec "$N8N_CONTAINER" -- bash -c "grep N8N_ADMIN_EMAIL $N8N_ADMIN_CREDS_FILE | cut -d= -f2")"
+N8N_ADMIN_PASSWORD_HASH="$(incus exec "$N8N_CONTAINER" -- bash -c "grep N8N_ADMIN_PASSWORD_HASH $N8N_ADMIN_CREDS_FILE | cut -d= -f2-")"
+
 log "installing n8n systemd service"
 SERVICE_FILE="$(mktemp)"
 cat > "$SERVICE_FILE" <<EOF
@@ -132,6 +167,11 @@ Environment=N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
 Environment=N8N_USER_FOLDER=/var/lib/n8n
 Environment=N8N_RUNNERS_ENABLED=true
 Environment=DB_SQLITE_POOL_SIZE=1
+Environment=N8N_INSTANCE_OWNER_MANAGED_BY_ENV=true
+Environment=N8N_INSTANCE_OWNER_EMAIL=${N8N_ADMIN_EMAIL}
+Environment=N8N_INSTANCE_OWNER_FIRST_NAME=Admin
+Environment=N8N_INSTANCE_OWNER_LAST_NAME=User
+Environment=N8N_INSTANCE_OWNER_PASSWORD_HASH=${N8N_ADMIN_PASSWORD_HASH}
 ExecStart=/usr/local/bin/n8n start
 Restart=on-failure
 RestartSec=5
@@ -154,6 +194,14 @@ for _ in $(seq 1 60); do
 done
 incus exec "$N8N_CONTAINER" -- curl -skf "https://127.0.0.1:5678/healthz"
 echo
+
+log "confirming the owner account was actually provisioned, not just that the flag was set"
+SETUP_STILL_NEEDED="$(incus exec "$N8N_CONTAINER" -- curl -sk https://127.0.0.1:5678/rest/settings | python3 -c "import json,sys; print(json.load(sys.stdin)['data']['userManagement']['showSetupOnFirstLoad'])")"
+if [ "$SETUP_STILL_NEEDED" = "True" ]; then
+    echo "n8n still reports showSetupOnFirstLoad=true after restart — owner env-var provisioning did not take effect as expected" >&2
+    exit 1
+fi
+log "owner account confirmed provisioned (showSetupOnFirstLoad=false)"
 
 log "provisioning n8n's SSH key for reaching this host (runs run-all.sh only, nothing else)"
 if incus exec "$N8N_CONTAINER" -- test -f /var/lib/n8n/.ssh/id_ed25519; then
@@ -233,6 +281,24 @@ import json, ssl, urllib.request
 ctx = ssl.create_default_context()
 data = json.dumps({'data': {'encryption_key': '${N8N_ENCRYPTION_KEY}'}}).encode()
 req = urllib.request.Request('${VAULT_URL}/v1/secret/data/n8n/encryption-key', data=data,
+    headers={'X-Vault-Token': '${VAULT_ROOT_TOKEN}', 'Content-Type': 'application/json'}, method='POST')
+urllib.request.urlopen(req, context=ctx, timeout=30)
+"
+fi
+
+# Additive, same reasoning: the owner account's password already lives
+# in-container (/root/n8n-admin-credentials.env, 600, root-only) — also
+# written to Vault for a single secrets inventory, same as Harbor's and
+# DefectDojo's admin passwords.
+N8N_ADMIN_KV_CODE="$(curl -s -o /dev/null -w '%{http_code}' "${VAULT_URL}/v1/secret/data/n8n/admin-creds" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
+if [ "$N8N_ADMIN_KV_CODE" != "200" ]; then
+    log "writing n8n's owner-account credentials into vault (secret/data/n8n/admin-creds)"
+    N8N_ADMIN_PASSWORD="$(incus exec "$N8N_CONTAINER" -- bash -c "grep N8N_ADMIN_PASSWORD= $N8N_ADMIN_CREDS_FILE | cut -d= -f2")"
+    python3 -c "
+import json, ssl, urllib.request
+ctx = ssl.create_default_context()
+data = json.dumps({'data': {'username': '${N8N_ADMIN_EMAIL}', 'password': '${N8N_ADMIN_PASSWORD}'}}).encode()
+req = urllib.request.Request('${VAULT_URL}/v1/secret/data/n8n/admin-creds', data=data,
     headers={'X-Vault-Token': '${VAULT_ROOT_TOKEN}', 'Content-Type': 'application/json'}, method='POST')
 urllib.request.urlopen(req, context=ctx, timeout=30)
 "
