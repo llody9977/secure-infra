@@ -32,35 +32,28 @@ CREDS_JSON="$(curl -sk "${VAULT_URL}/v1/secret/data/registry/robot-push-quaranti
 ROBOT_NAME="$(echo "$CREDS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["name"])')"
 ROBOT_SECRET="$(echo "$CREDS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["secret"])')"
 
-log "pulling ${UPSTREAM_REF} directly from upstream"
-# Explicit --platform, not just "docker pull <ref>": for a genuinely
-# multi-arch upstream image (postgres:18.4-alpine is a real manifest
-# list, unlike single-arch images like valkey's own tags here), docker's
-# containerd-snapshotter image store keeps the pulled reference as a
-# multi-platform index rather than reducing it to this host's own
-# platform. Tagging and pushing that index then fails outright ("image
-# ... was found but does not provide any platform") — confirmed live.
-# Pinning the platform to this host's own architecture at pull time
-# avoids ever having an index locally to push in the first place.
-# Derived from the container's own docker daemon, not hardcoded, so this
-# keeps working if this repo is ever deployed on a different arch host.
-#
-# Removing any already-cached local copy first, not just adding
-# --platform to the pull: confirmed live that "docker pull --platform
-# ... <ref>" against a reference docker already has cached (e.g. from an
-# earlier run of this exact script, before this fix existed) reports
-# "Status: Image is up to date" and leaves the existing multi-platform
-# index completely untouched — the platform flag only takes effect on a
-# pull that actually fetches something. Removing first guarantees this
-# script is idempotent even against its own past runs' stale state.
-PULL_PLATFORM="linux/$(incus exec "$REGISTRY_CONTAINER" -- docker version --format '{{.Server.Arch}}')"
-incus exec "$REGISTRY_CONTAINER" -- docker rmi "$UPSTREAM_REF" >/dev/null 2>&1 || true
-incus exec "$REGISTRY_CONTAINER" -- docker pull --platform "$PULL_PLATFORM" "$UPSTREAM_REF"
+# docker pull+tag+push (tried first, simpler) turned out unreliable for
+# a genuinely multi-arch upstream image (postgres:18.4-alpine is a real
+# OCI image index; valkey's own tags here effectively aren't) — even
+# pulling by a specific single-platform digest and pushing with an
+# explicit --platform flag still failed ("does not provide the specified
+# platform"), confirmed live across several attempts. Docker's own
+# containerd-snapshotter content store keeps tracking a manifest's
+# parent index even when referenced individually, and that provenance
+# link is what breaks the push, not anything about the pull step itself.
+# skopeo copies between registries directly over each one's HTTP API,
+# with no local docker daemon/content-store round-trip at all — asking
+# it to override the platform makes it fetch and push exactly one
+# concrete manifest, sidestepping this whole class of problem. Confirmed
+# working live where every docker-based approach failed.
+incus exec "$REGISTRY_CONTAINER" -- command -v skopeo >/dev/null 2>&1 || incus exec "$REGISTRY_CONTAINER" -- bash -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y skopeo'
+PULL_PLATFORM="$(incus exec "$REGISTRY_CONTAINER" -- docker version --format '{{.Server.Arch}}')"
 
-log "tagging as ${QUARANTINE_PROJECT}/${TARGET_REF} and pushing"
-incus exec "$REGISTRY_CONTAINER" -- docker tag "$UPSTREAM_REF" "${REGISTRY_FQDN}/${QUARANTINE_PROJECT}/${TARGET_REF}"
-incus exec "$REGISTRY_CONTAINER" -- docker logout "$REGISTRY_FQDN" >/dev/null 2>&1 || true
-echo "$ROBOT_SECRET" | incus exec "$REGISTRY_CONTAINER" -- docker login "$REGISTRY_FQDN" -u "$ROBOT_NAME" --password-stdin
-incus exec "$REGISTRY_CONTAINER" -- docker push "${REGISTRY_FQDN}/${QUARANTINE_PROJECT}/${TARGET_REF}"
+log "copying ${UPSTREAM_REF} -> ${QUARANTINE_PROJECT}/${TARGET_REF} via skopeo (platform: linux/${PULL_PLATFORM})"
+incus exec "$REGISTRY_CONTAINER" -- skopeo copy \
+    --dest-tls-verify=false \
+    --override-os linux --override-arch "$PULL_PLATFORM" \
+    --dest-creds "${ROBOT_NAME}:${ROBOT_SECRET}" \
+    "docker://${UPSTREAM_REF}" "docker://${REGISTRY_FQDN}/${QUARANTINE_PROJECT}/${TARGET_REF}"
 
 log "done. ${UPSTREAM_REF} -> ${QUARANTINE_PROJECT}/${TARGET_REF}"
