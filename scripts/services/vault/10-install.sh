@@ -495,6 +495,24 @@ path "sys/health" {
 path "identity/*" {
   capabilities = ["create", "read", "update", "delete", "list"]
 }
+# Vault's own web UI calls these three unconditionally on every page
+# load to figure out what to render — not object access, pure
+# self-introspection ("what can I do", "what's this cluster's config").
+# Missing them isn't a quieter degradation, it's a hard failure: Vault's
+# UI surfaced this exact gap as "Resultant ACL check failed" right after
+# a real login, confirmed via the audit log showing permission denied on
+# read sys/internal/ui/resultant-acl, read sys/config/state/sanitized,
+# and update sys/capabilities-self — every other AppRole in this repo
+# never hits this because none of them use the UI at all.
+path "sys/internal/ui/resultant-acl" {
+  capabilities = ["read"]
+}
+path "sys/config/state/sanitized" {
+  capabilities = ["read"]
+}
+path "sys/capabilities-self" {
+  capabilities = ["update"]
+}
 HCLEOF
         incus file push "$SSO_ADMIN_POLICY_FILE" "$VAULT_CONTAINER/tmp/sso-admin-policy.hcl"
         rm -f "$SSO_ADMIN_POLICY_FILE"
