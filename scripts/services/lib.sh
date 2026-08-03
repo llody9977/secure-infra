@@ -137,6 +137,21 @@ trust_internal_ca() {
         incus file push "$tmp" "${container}${target_path}"
         rm -f "$tmp"
         incus exec "$container" -- update-ca-certificates >/dev/null
+        # Docker caches its trust roots at daemon startup and does not
+        # pick up a newly-trusted CA on its own (same requirement already
+        # documented for the self-signed-cert case in registry's own
+        # install script) -- confirmed live: a fresh rebuild where a
+        # service's listener cert got swapped from self-signed to a
+        # Vault-PKI-issued one AFTER this function ran left that
+        # container's docker still only trusting the old self-signed
+        # cert, failing every push/pull with "certificate signed by
+        # unknown authority" even though the CA was correctly in the
+        # container's own OS trust store. Restart only if docker is
+        # actually installed here -- this helper is also called for
+        # containers that don't run it.
+        if incus exec "$container" -- dpkg -s docker.io >/dev/null 2>&1; then
+            incus exec "$container" -- systemctl restart docker
+        fi
     else
         if [ -f "$target_path" ] && [ "$(cat "$target_path")" = "$cert_pem" ]; then
             return 0
