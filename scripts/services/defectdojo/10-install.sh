@@ -193,9 +193,16 @@ fi  # end of "$defectdojo_already_installed" = false — fresh-install-only step
 DESIRED_ALLOWED_HOSTS="DD_ALLOWED_HOSTS=${DEFECTDOJO_FQDN},${DEFECTDOJO_EXTERNAL_FQDN},${DEFECTDOJO_ADDRESS},localhost"
 CURRENT_ALLOWED_HOSTS="$(incus exec "$DEFECTDOJO_CONTAINER" -- grep '^DD_ALLOWED_HOSTS=' /opt/defectdojo/.env 2>/dev/null || true)"
 if [ "$CURRENT_ALLOWED_HOSTS" != "$DESIRED_ALLOWED_HOSTS" ]; then
-    log "DD_ALLOWED_HOSTS out of date on '$DEFECTDOJO_CONTAINER' (was: ${CURRENT_ALLOWED_HOSTS:-unset}) — updating and restarting the app services"
+    log "DD_ALLOWED_HOSTS out of date on '$DEFECTDOJO_CONTAINER' (was: ${CURRENT_ALLOWED_HOSTS:-unset}) — updating and recreating the app services"
     incus exec "$DEFECTDOJO_CONTAINER" -- sed -i "s|^DD_ALLOWED_HOSTS=.*|${DESIRED_ALLOWED_HOSTS}|" /opt/defectdojo/.env
-    incus exec "$DEFECTDOJO_CONTAINER" -- bash -c 'cd /opt/defectdojo && docker compose restart uwsgi nginx celerybeat celeryworker'
+    # `docker compose restart` restarts the same process with whatever
+    # environment it was originally created with — it does NOT re-read
+    # .env at all. Confirmed live: after a restart, `docker exec ... env`
+    # on uwsgi still showed the OLD DD_ALLOWED_HOSTS value, and
+    # aspm.${DOMAIN} kept 400ing. `up -d` recreates each container fresh
+    # from the current .env, which is what's actually needed here.
+    incus exec "$DEFECTDOJO_CONTAINER" -- bash -c \
+        'cd /opt/defectdojo && docker compose -f docker-compose.yml -f docker-compose.override.https.yml up -d uwsgi nginx celerybeat celeryworker'
 else
     log "DD_ALLOWED_HOSTS already up to date, skipping"
 fi
