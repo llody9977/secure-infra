@@ -1834,6 +1834,50 @@ trust-store files, and — the actual permanent fix —
 `openssl x509 -noout` before writing it anywhere, so a Vault error body
 can never silently corrupt a trust store again.
 
+## Note on secure-infra's own change control
+
+Until now, `secure-infra` was local-only (a deliberate earlier call) —
+which meant whatever was actually deployed on the host was just whatever
+happened to be `rsync`'d there by hand, with no diff, history, or review
+trail for it. Fixing a script meant either an ad-hoc edit-and-rsync cycle
+or SSHing in and hand-editing files directly on the host — no real
+change control.
+
+Fixed by pushing `secure-infra` to a private GitHub repo, and making the
+two SSH forced-command dispatchers (`registry/runner-dispatch.sh`, used
+by the vendor-images GitHub Actions workflow; `registry/n8n-dispatch.sh`,
+used by n8n's scheduled pipeline) `git pull --ff-only` the repo before
+dispatching whatever action was actually requested. The host's clone
+authenticates with its own read-only GitHub deploy key
+(`~/.ssh/secure-infra-deploy-key`, generated on the host, never
+transmitted) — matching every other credential in this repo, scoped to
+exactly what it needs and nothing more. A fix to either dispatched
+pipeline now goes through a normal commit + push, and the next dispatched
+run picks it up automatically.
+
+One easy-to-miss correctness requirement, worth calling out since it
+almost got missed: n8n's own workflow inspects a dispatched stage's
+**stdout** directly (comparing `evaluate-promotion`'s output against the
+literal string `PROMOTE`) to decide whether to promote or reject. `git
+pull`'s own output is redirected to stderr in both dispatchers
+specifically so it can never land in that stream and corrupt the
+comparison — confirmed live by isolating stdout with `2>/dev/null` and
+checking it was genuinely empty before trusting this.
+
+**Deliberately scoped narrower than it could be**: this only gives
+git-backed change control to the specific already-allowlisted actions
+each dispatcher can run (import one vendor image; run one pipeline
+stage) — it does not make infrastructure deployment itself
+(`scripts/services/*/10-install.sh`) something CI triggers automatically.
+That was a deliberate choice, not an oversight: those scripts create
+containers, rewrite network ACLs, and write Vault policies — root-level
+changes to the exact systems (identity, network boundaries, secrets)
+this whole build has been careful about, and unattended execution of
+that on every push (or even via a manual GitHub UI button) would mean a
+bad merge or a compromised action dependency could make those changes
+with no human reading the diff first. Actual infra deploys stay a
+human-triggered SSH action for now.
+
 ## What's next
 
 Zones, DNS, registry, LAN ingress, the CI runner, DefectDojo, and filesystem
