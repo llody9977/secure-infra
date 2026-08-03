@@ -4,6 +4,43 @@ Applies to any Ubuntu 26.04 host this repo targets — a bare-metal container
 host, a VM, whatever `config/` currently points at (see
 [CONFIGURATION.md](CONFIGURATION.md) for what's configurable).
 
+## Naming conventions
+
+Arrived at ad hoc over the course of this repo's history (several
+existing names got renamed mid-session once the pattern became clear —
+`NUC_HOST`/`NUC_SSH_USER` → `SSH_HOST`/`SSH_USER`,
+`defectdojo.${DOMAIN}` → `aspm.${DOMAIN}`); codified here so anything new
+follows the same rule from the start instead of needing a later fix:
+
+- **External/browser-facing DNS hostnames**: function-named, never the
+  vendor/product name — `registry` (Harbor), `aspm` (DefectDojo), `idp`
+  (Authentik), `vault`, `llm`. The reasoning: the hostname a person types
+  is about *what the thing does*, not which vendor happens to implement
+  it today — swapping DefectDojo for a different vulnerability-management
+  tool later shouldn't mean re-training anyone's muscle memory.
+- **Incus container names**: match the DNS hostname where one already
+  exists and is stable (`registry`, `idp`, `vault`, `defectdojo`, `llm`,
+  `n8n`) — not renamed just to chase the rule once a container is live
+  and working; real operational cost (container recreation, updating
+  every script that references it by name) for no functional benefit.
+  New services should pick a function name from the start so this
+  question never comes up for them.
+- **Vault secret paths**: `secret/data/<service>/<purpose>` —
+  `secret/data/n8n/admin-creds`, `secret/data/registry/robot-promote`,
+  `secret/data/idp/admin-creds`.
+- **Vault policies**: `<service>-<role>` — `sso-admin`, `registry-promote`.
+- **GitHub Actions variables/secrets**: `SCREAMING_SNAKE_CASE`, generic
+  and portable across environments — never a literal name tied to this
+  specific deployment's hardware (`NUC_HOST` was the mistake here; fixed
+  to `SSH_HOST`).
+- **`config/vendor_images.env` entries**: `service:image-name:upstream-ref`
+  — `image-name` is the bare name it's tagged as inside
+  quarantine/trusted; when a service has multiple sidecars using the
+  same common image (e.g. `postgres`, `valkey`), prefix with the service
+  name (`defectdojo-postgres`, `authentik-postgres`) so
+  `config/app_criticality.env` keys never collide across services that
+  happen to share an upstream image.
+
 ## What gets deployed
 
 - Incus, minimally initialized, with the stock flat bridge removed from the
@@ -1912,6 +1949,52 @@ address is static in this deployment, not something that changes.
 Confirmed live end-to-end after both fixes: `curl` (no `-k`) against
 Vault by IP returns `200`, and a full `registry/10-install.sh` /
 `n8n/10-install.sh` re-run completes cleanly with both services healthy.
+
+## Note on local accounts and break-glass access
+
+"Local accounts should be disabled unless it's for break-glass use, and
+that credential must also be in Vault" doesn't mean quite the same thing
+for all four in-scope services — worth being explicit about the actual
+reasoning per service rather than applying one rule uniformly where it
+doesn't fit:
+
+- **Harbor**: local `admin` stays enabled. Harbor has no way to fully
+  disable it even under `auth_mode=oidc_auth` — confirmed earlier this
+  session, it's not something Harbor's own settings expose a toggle for.
+  So this is already exactly the target state: SSO is the enforced
+  primary path, local admin is break-glass by construction (not a choice
+  this repo made), and the password already lives in Vault at
+  `secret/data/registry/admin-creds` (confirmed live, `200`).
+- **DefectDojo**: has no SSO at all in this build — Community Edition
+  gap, confirmed by grepping the actual source, not a config bug (see
+  "Note on the aspm/DefectDojo external hostname" and the SSO section
+  above). Its local admin *is* the only path, not a break-glass exception
+  to an SSO primary that doesn't exist here. Documenting this plainly
+  rather than attempting to force a "disable" that would just lock out
+  all access to the tool. Already in Vault at
+  `secret/data/defectdojo/admin-creds` (confirmed live, `200`).
+- **Vault**: the root token and unseal keys are the ultimate break-glass
+  — and structurally can't be "stored in Vault" themselves (Vault can't
+  hold the keys that unseal it before it's unsealed). They stay exactly
+  where they already are: `/root/vault-init-credentials.json` inside the
+  `vault` container, 600, root-only. AppRole (for machine consumers) and
+  the OIDC `sso-admin` role (for human SSO login) are the actual daily-use
+  paths — root token usage elsewhere in this repo was already removed in
+  an earlier audit (`promote-image.sh`/`reject-image.sh` moved to a
+  scoped AppRole). This is the one credential in the whole stack that's a
+  necessary, structural exception to "everything lives in Vault," not an
+  oversight.
+- **Authentik**: the `akadmin` bootstrap superuser stays enabled as
+  break-glass — if Authentik's own OIDC configuration ever breaks, it's
+  the only way back in, since Authentik *is* the IdP everything else
+  depends on. Already in Vault at `secret/data/idp/admin-creds`
+  (confirmed live, `200`).
+
+All four Vault paths referenced above were checked live (`curl` against
+each, `200` for all) before writing this section, along with the robot
+credentials (`secret/data/registry/robot-{push-quarantine,promote,pull-trusted}`)
+and both apps' OIDC client secrets (`secret/data/idp/{harbor,vault}-oidc`)
+— all present, nothing found missing in this pass.
 
 ## Note on the Vault SSO account's real permissions
 
