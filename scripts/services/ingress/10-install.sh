@@ -41,6 +41,7 @@ DEFECTDOJO_ADDRESS="$(resolve_host_ip defectdojo)"
 VAULT_ADDRESS="$(resolve_host_ip vault)"
 N8N_ADDRESS="$(resolve_host_ip n8n)"
 IDP_ADDRESS="$(resolve_host_ip idp)"
+LLM_ADDRESS="$(resolve_host_ip llm)"
 HOST_LAN_IP="$(host_lan_ip)"
 
 if container_exists "$INGRESS_CONTAINER"; then
@@ -84,7 +85,7 @@ incus exec "$INGRESS_CONTAINER" -- bash -c '
     printf "nameserver %s\nnameserver 1.1.1.1\n" "'"${DNS_ADDRESS}"'" > /etc/resolv.conf
 '
 
-log "configuring nginx stream proxy: single LAN:443, routed by SNI -> registry (${REGISTRY_ADDRESS}:443) / aspm/defectdojo (${DEFECTDOJO_ADDRESS}:8443) / vault (${VAULT_ADDRESS}:8202) / n8n (${N8N_ADDRESS}:5678) / idp (${IDP_ADDRESS}:9443)"
+log "configuring nginx stream proxy: single LAN:443, routed by SNI -> registry (${REGISTRY_ADDRESS}:443) / aspm/defectdojo (${DEFECTDOJO_ADDRESS}:8443) / vault (${VAULT_ADDRESS}:8202) / n8n (${N8N_ADDRESS}:5678) / idp (${IDP_ADDRESS}:9443) / llm (${LLM_ADDRESS}:11435)"
 incus exec "$INGRESS_CONTAINER" -- bash -c "cat > /etc/nginx/nginx.conf" <<EOF
 user www-data;
 worker_processes auto;
@@ -110,6 +111,7 @@ stream {
         vault.${DOMAIN}       vault;
         n8n.${DOMAIN}         n8n;
         idp.${DOMAIN}         idp;
+        llm.${DOMAIN}         llm;
         default               registry;
     }
 
@@ -138,6 +140,17 @@ stream {
 
     upstream idp {
         server ${IDP_ADDRESS}:9443;
+    }
+
+    upstream llm {
+        # 11435, not Ollama's own 11434 — routes through the TLS-
+        # terminating nginx sidecar (llm/10-install.sh) in front of it,
+        # since Ollama itself has no TLS support at all and is bound to
+        # loopback-only on that container. API-only (no web UI ships with
+        # Ollama) — this just gives it the same clean
+        # https://llm.${DOMAIN} pattern every other service already has,
+        # instead of a raw IP:port a human has to remember separately.
+        server ${LLM_ADDRESS}:11435;
     }
 
     server {
@@ -216,4 +229,4 @@ if ! incus network acl show cicd-trusted-acl | grep -q "ingress zone -> registry
         description="ingress zone -> registry"
 fi
 
-log "done. https://registry.${DOMAIN}, https://aspm.${DOMAIN}, https://vault.${DOMAIN}, https://n8n.${DOMAIN}, https://idp.${DOMAIN} (all on 443, routed by SNI), and DNS for ${DOMAIN} all reachable from the LAN via this host's IP."
+log "done. https://registry.${DOMAIN}, https://aspm.${DOMAIN}, https://vault.${DOMAIN}, https://n8n.${DOMAIN}, https://idp.${DOMAIN}, https://llm.${DOMAIN} (all on 443, routed by SNI), and DNS for ${DOMAIN} all reachable from the LAN via this host's IP."
