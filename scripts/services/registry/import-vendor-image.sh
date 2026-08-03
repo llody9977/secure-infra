@@ -44,7 +44,17 @@ log "pulling ${UPSTREAM_REF} directly from upstream"
 # avoids ever having an index locally to push in the first place.
 # Derived from the container's own docker daemon, not hardcoded, so this
 # keeps working if this repo is ever deployed on a different arch host.
+#
+# Removing any already-cached local copy first, not just adding
+# --platform to the pull: confirmed live that "docker pull --platform
+# ... <ref>" against a reference docker already has cached (e.g. from an
+# earlier run of this exact script, before this fix existed) reports
+# "Status: Image is up to date" and leaves the existing multi-platform
+# index completely untouched — the platform flag only takes effect on a
+# pull that actually fetches something. Removing first guarantees this
+# script is idempotent even against its own past runs' stale state.
 PULL_PLATFORM="linux/$(incus exec "$REGISTRY_CONTAINER" -- docker version --format '{{.Server.Arch}}')"
+incus exec "$REGISTRY_CONTAINER" -- docker rmi "$UPSTREAM_REF" >/dev/null 2>&1 || true
 incus exec "$REGISTRY_CONTAINER" -- docker pull --platform "$PULL_PLATFORM" "$UPSTREAM_REF"
 
 log "tagging as ${QUARANTINE_PROJECT}/${TARGET_REF} and pushing"
