@@ -684,62 +684,79 @@ fi
 # the new version's images get imported+promoted using the still-running
 # OLD Harbor's own registry, scanning and approving the images for its
 # own replacement, before Harbor itself ever touches them directly.
-log "importing and promoting harbor's own vendor images"
-./import-and-promote-vendor-images.sh harbor
-
-# Checked against the RUNNING containers' actual images, not the compose
-# file's text — confirmed live that these can disagree: a prior run can
-# rewrite the compose file (sed, below) and then fail before `docker
-# compose up -d` ever runs (e.g. the pull itself failing), leaving the
-# file saying "trusted" while the containers are still on the old images.
-# Grepping the file alone would then wrongly skip the repoint forever.
-# Requires ALL of harbor's own images to be running from trusted, not
-# just one — a partial match would otherwise let a half-finished repoint
-# look "done" and never get completed.
-HARBOR_IMAGE_COUNT="$(echo "$VENDOR_IMAGES" | grep -c '^harbor:')"
-RUNNING_FROM_TRUSTED="$(incus exec "$REGISTRY_CONTAINER" -- bash -c "cd /opt/harbor && docker compose ps --format '{{.Image}}' | grep -c '${REGISTRY_FQDN}/trusted/' || true")"
-log "checking whether harbor's containers are already running from trusted (${RUNNING_FROM_TRUSTED:-0}/${HARBOR_IMAGE_COUNT})"
-if [ "${RUNNING_FROM_TRUSTED:-0}" -eq "$HARBOR_IMAGE_COUNT" ]; then
-    log "harbor's containers already run from trusted, skipping repoint"
+# The scan step of import-and-promote-vendor-images.sh hard-requires
+# DefectDojo (26-scan-quarantine-image.sh fetches an API token from it) —
+# but in this repo's own dependency order, DefectDojo deploys AFTER
+# Harbor (it needs Harbor's own `trusted` project for its sidecars).
+# Confirmed live: running this against a genuinely fresh DefectDojo-less
+# bootstrap errors every single image ("Instance not found"), and since
+# nothing would actually land in `trusted`, attempting the repoint below
+# anyway would rewrite harbor's own compose file to pull images that
+# don't exist there yet, tearing Harbor itself down. Skipping the whole
+# self-promote+repoint dance until DefectDojo exists — same "not yet
+# deployed, skip for now" pattern already used for vault's own vendor-
+# image backfill. Re-running this script once DefectDojo is up completes
+# it, same as any other re-run.
+if ! container_exists "defectdojo"; then
+    log "defectdojo not yet deployed — skipping harbor's own vendor-image self-promotion for now (re-run this script after defectdojo/10-install.sh)"
 else
-    log "repointing harbor's own compose file to pull from trusted"
-    PULL_TRUSTED_JSON="$(curl -s "${VAULT_URL}/v1/secret/data/registry/robot-pull-trusted" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
-    PULL_TRUSTED_NAME="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["name"])')"
-    PULL_TRUSTED_SECRET="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["secret"])')"
+    log "importing and promoting harbor's own vendor images"
+    ./import-and-promote-vendor-images.sh harbor
 
-    SED_ARGS=()
-    for entry in $VENDOR_IMAGES; do
-        entry_service="${entry%%:*}"
-        [ "$entry_service" = "harbor" ] || continue
-        rest="${entry#*:}"
-        image_name="${rest%%:*}"
-        upstream_ref="${rest#*:}"
-        tag="${upstream_ref##*:}"
-        SED_ARGS+=(-e "s|image: ${upstream_ref}|image: ${REGISTRY_FQDN}/trusted/${image_name}:${tag}|")
-    done
-    incus exec "$REGISTRY_CONTAINER" -- sed -i "${SED_ARGS[@]}" /opt/harbor/docker-compose.yml
+    # Checked against the RUNNING containers' actual images, not the compose
+    # file's text — confirmed live that these can disagree: a prior run can
+    # rewrite the compose file (sed, below) and then fail before `docker
+    # compose up -d` ever runs (e.g. the pull itself failing), leaving the
+    # file saying "trusted" while the containers are still on the old images.
+    # Grepping the file alone would then wrongly skip the repoint forever.
+    # Requires ALL of harbor's own images to be running from trusted, not
+    # just one — a partial match would otherwise let a half-finished repoint
+    # look "done" and never get completed.
+    HARBOR_IMAGE_COUNT="$(echo "$VENDOR_IMAGES" | grep -c '^harbor:')"
+    RUNNING_FROM_TRUSTED="$(incus exec "$REGISTRY_CONTAINER" -- bash -c "cd /opt/harbor && docker compose ps --format '{{.Image}}' | grep -c '${REGISTRY_FQDN}/trusted/' || true")"
+    log "checking whether harbor's containers are already running from trusted (${RUNNING_FROM_TRUSTED:-0}/${HARBOR_IMAGE_COUNT})"
+    if [ "${RUNNING_FROM_TRUSTED:-0}" -eq "$HARBOR_IMAGE_COUNT" ]; then
+        log "harbor's containers already run from trusted, skipping repoint"
+    else
+        log "repointing harbor's own compose file to pull from trusted"
+        PULL_TRUSTED_JSON="$(curl -s "${VAULT_URL}/v1/secret/data/registry/robot-pull-trusted" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
+        PULL_TRUSTED_NAME="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["name"])')"
+        PULL_TRUSTED_SECRET="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["secret"])')"
 
-    log "logging in as pull-trusted and pulling the new images (while harbor's own registry is still up to serve them)"
-    incus exec "$REGISTRY_CONTAINER" -- docker logout "$REGISTRY_FQDN" >/dev/null 2>&1 || true
-    echo "$PULL_TRUSTED_SECRET" | incus exec "$REGISTRY_CONTAINER" -- docker login "$REGISTRY_FQDN" -u "$PULL_TRUSTED_NAME" --password-stdin
-    # Pull BEFORE recreating anything — confirmed the hard way that
-    # `docker compose down` first tears down Harbor's own registry/nginx
-    # (which are themselves two of the images being repointed), so there's
-    # nothing left running at registry.home.arap to serve the very pull
-    # this same command then tries to make. Pulling first, while the OLD
-    # stack is still up and self-serving, avoids that chicken-and-egg
-    # entirely — `docker compose up -d` then just recreates whatever
-    # changed using the already-local images, no re-pull needed.
-    incus exec "$REGISTRY_CONTAINER" -- bash -c 'cd /opt/harbor && docker compose pull'
-    incus exec "$REGISTRY_CONTAINER" -- bash -c 'cd /opt/harbor && docker compose up -d'
+        SED_ARGS=()
+        for entry in $VENDOR_IMAGES; do
+            entry_service="${entry%%:*}"
+            [ "$entry_service" = "harbor" ] || continue
+            rest="${entry#*:}"
+            image_name="${rest%%:*}"
+            upstream_ref="${rest#*:}"
+            tag="${upstream_ref##*:}"
+            SED_ARGS+=(-e "s|image: ${upstream_ref}|image: ${REGISTRY_FQDN}/trusted/${image_name}:${tag}|")
+        done
+        incus exec "$REGISTRY_CONTAINER" -- sed -i "${SED_ARGS[@]}" /opt/harbor/docker-compose.yml
 
-    log "waiting for harbor API to come back up"
-    for _ in $(seq 1 30); do
-        code="$(incus exec "$REGISTRY_CONTAINER" -- curl -sk -o /dev/null -w '%{http_code}' \
-            -u "admin:${HARBOR_ADMIN_PASSWORD}" "https://${REGISTRY_FQDN}/api/v2.0/systeminfo" || true)"
-        [ "$code" = "200" ] && break
-        sleep 3
-    done
+        log "logging in as pull-trusted and pulling the new images (while harbor's own registry is still up to serve them)"
+        incus exec "$REGISTRY_CONTAINER" -- docker logout "$REGISTRY_FQDN" >/dev/null 2>&1 || true
+        echo "$PULL_TRUSTED_SECRET" | incus exec "$REGISTRY_CONTAINER" -- docker login "$REGISTRY_FQDN" -u "$PULL_TRUSTED_NAME" --password-stdin
+        # Pull BEFORE recreating anything — confirmed the hard way that
+        # `docker compose down` first tears down Harbor's own registry/nginx
+        # (which are themselves two of the images being repointed), so there's
+        # nothing left running at registry.home.arap to serve the very pull
+        # this same command then tries to make. Pulling first, while the OLD
+        # stack is still up and self-serving, avoids that chicken-and-egg
+        # entirely — `docker compose up -d` then just recreates whatever
+        # changed using the already-local images, no re-pull needed.
+        incus exec "$REGISTRY_CONTAINER" -- bash -c 'cd /opt/harbor && docker compose pull'
+        incus exec "$REGISTRY_CONTAINER" -- bash -c 'cd /opt/harbor && docker compose up -d'
+
+        log "waiting for harbor API to come back up"
+        for _ in $(seq 1 30); do
+            code="$(incus exec "$REGISTRY_CONTAINER" -- curl -sk -o /dev/null -w '%{http_code}' \
+                -u "admin:${HARBOR_ADMIN_PASSWORD}" "https://${REGISTRY_FQDN}/api/v2.0/systeminfo" || true)"
+            [ "$code" = "200" ] && break
+            sleep 3
+        done
+    fi
 fi
 
 # --- Trust the internal CA so harbor-core can verify OTHER Vault-PKI-
