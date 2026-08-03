@@ -53,8 +53,21 @@ fi
 log "scanning ${QUARANTINE_PROJECT}/${REPO}:${TAG} with trivy image"
 REPORT_NAME="trivy-quarantine-$(echo "${REPO}-${TAG}" | tr -c 'a-zA-Z0-9_.-' '_').json"
 REPORT_IN_CONTAINER="/tmp/${REPORT_NAME}"
+# --image-src remote, not trivy's own default priority order (docker,
+# containerd, podman, remote): this script's whole design point is
+# scanning Harbor's own registry copy by reference, not whatever might
+# happen to already be cached in the registry container's local docker
+# daemon under a matching name. Confirmed live: a stale local docker tag
+# left over from an earlier debugging attempt (registry.home.arap/
+# quarantine/defectdojo-postgres:18.4-alpine, tagged via plain docker
+# pull/tag before this repo switched to skopeo for vendor-image imports)
+# silently shadowed the real, correctly-pushed Harbor image — trivy's
+# "docker" backend matched it first and fed trivy a broken local
+# representation, throwing an utterly misleading "not found in tar"
+# error that looked like image corruption but had nothing to do with
+# Harbor's actual (perfectly valid) copy at all.
 incus exec "$REGISTRY_CONTAINER" -- env TRIVY_USERNAME=admin TRIVY_PASSWORD="$HARBOR_ADMIN_PASSWORD" \
-    trivy image --insecure --format json --output "$REPORT_IN_CONTAINER" --quiet \
+    trivy image --insecure --image-src remote --format json --output "$REPORT_IN_CONTAINER" --quiet \
     "${REGISTRY_FQDN}/${QUARANTINE_PROJECT}/${REPO}:${TAG}"
 
 REPORT_LOCAL="$(mktemp --suffix=.json)"
