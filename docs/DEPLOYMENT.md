@@ -1061,6 +1061,37 @@ revocable channel.
 
 **Deployment choices, and why:**
 
+- **Containerized (`hashicorp/vault` official image via docker-compose),
+  not a raw-binary-plus-systemd install** — a later change from how this
+  started. Chosen so Vault's own image can flow through the same
+  quarantine→trusted pipeline every other service's vendor images do
+  (`config/vendor_images.env`), and so its deployment goes through the
+  same CI/CD-triggered path as Harbor/DefectDojo/Authentik rather than a
+  human running it by hand over SSH. `network_mode: host` on the compose
+  service is deliberate: it means the container binds directly to the
+  LXC's own network namespace, so every existing assumption downstream
+  (AppRole/PKI consumers hitting `127.0.0.1:8200` or the container's LAN
+  IP, the SSO-redirect nginx sidecar, ingress's SNI mapping) needed zero
+  changes — this kept containerizing Vault a change to *how the server
+  process is started*, not *how anything else finds it*. The standalone
+  `vault` CLI binary stays installed directly on the LXC alongside the
+  container purely for admin scripting (init/unseal/policy/auth writes)
+  — rewriting every such call to go through `docker exec` instead would
+  have meant touching most of this script for no real benefit.
+
+  This containerization also runs into the same bootstrap exception
+  Harbor's own install already documents (see "Note on routing
+  infrastructure images through the promotion pipeline"), one level
+  deeper: Vault is the very first thing this whole stack deploys, so its
+  own first deployment can't pull from Harbor's `trusted` project either
+  — that project doesn't exist yet, and Harbor itself needs Vault (PKI,
+  KV) before Harbor can even finish its own bootstrap. Resolved the same
+  way Harbor's own exception is: Vault's first deploy pulls
+  `hashicorp/vault` directly from Docker Hub, and once both Vault and
+  Harbor exist, a one-time backfill imports and promotes Vault's own
+  image into `trusted` and repoints the compose file there — every real
+  version bump after that goes through the normal pipeline like any other
+  vendor image.
 - **Integrated Raft storage**, not a separate Consul cluster — this is a
   single-node deployment, and Raft is Vault's own supported storage
   backend for exactly that case, no extra service to run.

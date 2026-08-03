@@ -26,6 +26,7 @@ VAULT_ADDRESS="$(resolve_host_ip "$VAULT_CONTAINER")"
 VAULT_FQDN="vault.${DOMAIN}"
 VAULT_URL="https://${VAULT_ADDRESS}:8200"
 VAULT_DOWNLOAD_URL="https://releases.hashicorp.com/vault/${VAULT_VERSION}/vault_${VAULT_VERSION}_linux_amd64.zip"
+REGISTRY_FQDN="registry.${DOMAIN}"
 
 if container_exists "$VAULT_CONTAINER"; then
     log "container '$VAULT_CONTAINER' already exists, skipping create"
@@ -33,6 +34,11 @@ else
     log "creating container '$VAULT_CONTAINER' on '$VAULT_ZONE' at $VAULT_ADDRESS"
     incus init "$IMAGE" "$VAULT_CONTAINER" --network "$VAULT_ZONE"
     incus config device set "$VAULT_CONTAINER" eth0 ipv4.address="$VAULT_ADDRESS"
+    # Needed for Docker (Vault itself now runs containerized — see the
+    # docker-compose section below), same requirement as registry/
+    # defectdojo/idp's own containers.
+    incus config set "$VAULT_CONTAINER" security.nesting true
+    incus config set "$VAULT_CONTAINER" security.privileged true
     incus start "$VAULT_CONTAINER"
 fi
 
@@ -47,7 +53,13 @@ done
 if incus exec "$VAULT_CONTAINER" -- test -x /usr/local/bin/vault; then
     log "vault binary already installed, skipping download"
 else
-    log "installing vault ${VAULT_VERSION} (pinned release, checksum-verified)"
+    # Vault's own SERVER PROCESS runs containerized (see the docker-compose
+    # section below) — this standalone binary is kept installed directly on
+    # the LXC purely for admin scripting (init/unseal/policy/auth writes
+    # throughout the rest of this script), matching this repo's decision to
+    # keep that diff small rather than rewriting every `vault` CLI call to
+    # go through `docker exec` instead.
+    log "installing vault ${VAULT_VERSION} CLI (pinned release, checksum-verified) for admin scripting"
     incus exec "$VAULT_CONTAINER" -- bash -c "
         set -e
         apt-get update -qq
@@ -61,12 +73,16 @@ else
     incus exec "$VAULT_CONTAINER" -- vault --version
 fi
 
-log "creating vault user, data/config/tls directories"
-incus exec "$VAULT_CONTAINER" -- bash -c '
-    id vault >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin vault
-    mkdir -p /opt/vault/data /etc/vault.d/tls
-    chown -R vault:vault /opt/vault
-'
+if incus exec "$VAULT_CONTAINER" -- dpkg -s docker.io >/dev/null 2>&1; then
+    log "docker already installed, skipping"
+else
+    log "installing docker (vault's own server process runs containerized)"
+    incus exec "$VAULT_CONTAINER" -- bash -c \
+        'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-v2'
+fi
+
+log "creating vault's data/config/tls/log directories"
+incus exec "$VAULT_CONTAINER" -- mkdir -p /opt/vault/data /etc/vault.d/tls /opt/vault /var/log/vault
 
 if incus exec "$VAULT_CONTAINER" -- test -f /etc/vault.d/tls/vault.crt; then
     log "vault TLS listener cert already exists, skipping"
@@ -76,21 +92,38 @@ else
         -keyout /etc/vault.d/tls/vault.key -out /etc/vault.d/tls/vault.crt \
         -subj "/CN=${VAULT_FQDN}" \
         -addext "subjectAltName=DNS:${VAULT_FQDN},IP:${VAULT_ADDRESS}"
-    incus exec "$VAULT_CONTAINER" -- bash -c 'chown vault:vault /etc/vault.d/tls/vault.* && chmod 640 /etc/vault.d/tls/vault.key'
+    # No host-side chown to a "vault" user needed (unlike the old
+    # systemd-supervised setup) — the official hashicorp/vault image's own
+    # entrypoint automatically chowns its bind-mounted config directory to
+    # its internal vault user on every container start, whenever the
+    # mounted content's ownership doesn't already match (confirmed by
+    # reading that entrypoint script directly, not assumed).
+    incus exec "$VAULT_CONTAINER" -- chmod 640 /etc/vault.d/tls/vault.key
 fi
 
 log "writing vault server config"
 VAULT_HCL="$(mktemp)"
 cat > "$VAULT_HCL" <<EOF
 storage "raft" {
-  path    = "/opt/vault/data"
+  # /vault/file, not /opt/vault/data — the in-container path the official
+  # hashicorp/vault image's own entrypoint expects and auto-chowns
+  # (bind-mounted from the host's /opt/vault/data below; the *host* path
+  # is unchanged from before containerization, only what Vault itself
+  # sees from inside the container is different).
+  path    = "/vault/file"
   node_id = "vault-1"
 }
 
 listener "tcp" {
   address       = "0.0.0.0:8200"
-  tls_cert_file = "/etc/vault.d/tls/vault.crt"
-  tls_key_file  = "/etc/vault.d/tls/vault.key"
+  # /vault/config, not /etc/vault.d — same reasoning as storage.path
+  # above: this is the in-container path (bind-mounted from the host's
+  # /etc/vault.d/tls below), matching the image's own auto-chowned
+  # config directory so the TLS key files get correct ownership for
+  # free, without needing to know in advance what UID the image's
+  # internal "vault" user happens to be.
+  tls_cert_file = "/vault/config/tls/vault.crt"
+  tls_key_file  = "/vault/config/tls/vault.key"
   tls_min_version = "tls12"
 }
 
@@ -111,41 +144,64 @@ ui           = true
 # would otherwise fail Vault's own startup check. Accepted tradeoff for a
 # containerized single-node deployment: swap is disabled at the host level
 # on this NUC already, so the realistic exposure this protects against
-# (secrets swapped to disk) doesn't apply here regardless.
+# (secrets swapped to disk) doesn't apply here regardless. Unchanged by
+# the move to Docker — the entrypoint's own setcap/mlock probe already
+# degrades gracefully on its own if CAP_IPC_LOCK isn't actually available
+# to the container, but Vault's own startup check still needs this config
+# flag set regardless of that probe's outcome.
 disable_mlock = true
 EOF
 incus file push "$VAULT_HCL" "$VAULT_CONTAINER/etc/vault.d/vault.hcl"
 rm -f "$VAULT_HCL"
-incus exec "$VAULT_CONTAINER" -- chown vault:vault /etc/vault.d/vault.hcl
 
-log "installing vault systemd service"
-VAULT_SERVICE="$(mktemp)"
-cat > "$VAULT_SERVICE" <<'EOF'
-[Unit]
-Description=HashiCorp Vault
-After=network-online.target
-Wants=network-online.target
+# Vault's own server process now runs containerized. Image reference
+# defaults to pulling directly from Docker Hub — the same kind of
+# unavoidable first-bootstrap exception Harbor's own install already has
+# (see config/vendor_images.env's header comment): Vault is the very
+# first thing this whole stack deploys, so on a genuinely fresh install
+# there is no `registry.${DOMAIN}/trusted` project yet to pull from at
+# all. Once Harbor exists, a later section below backfills Vault's own
+# image into `trusted` and repoints this compose file at it — from then
+# on, re-running this script pulls from `trusted` like every other
+# vendor image.
+VAULT_IMAGE_REF="hashicorp/vault:${VAULT_VERSION}"
+if incus exec "$VAULT_CONTAINER" -- test -f /opt/vault/docker-compose.yml && \
+   incus exec "$VAULT_CONTAINER" -- grep -q "${REGISTRY_FQDN}/trusted/vault:" /opt/vault/docker-compose.yml 2>/dev/null; then
+    VAULT_IMAGE_REF="${REGISTRY_FQDN}/trusted/vault:${VAULT_VERSION}"
+fi
 
-[Service]
-User=vault
-Group=vault
-ExecStart=/usr/local/bin/vault server -config=/etc/vault.d/vault.hcl
-ExecReload=/bin/kill --signal HUP $MAINPID
-KillMode=process
-KillSignal=SIGINT
-Restart=on-failure
-RestartSec=5
-LimitNOFILE=65536
-LimitMEMLOCK=infinity
-
-[Install]
-WantedBy=multi-user.target
+log "writing vault's docker-compose file (image: ${VAULT_IMAGE_REF})"
+VAULT_COMPOSE="$(mktemp)"
+cat > "$VAULT_COMPOSE" <<EOF
+services:
+  vault:
+    image: ${VAULT_IMAGE_REF}
+    container_name: vault
+    # Deliberate choice, not an oversight: everything downstream already
+    # assumes Vault answers on 127.0.0.1:8200 / this container's own LAN
+    # IP (the SSO-redirect nginx sidecar, every AppRole/PKI-consuming
+    # host-side script in this repo, ingress's SNI mapping) — network_mode
+    # host means none of that needs to change at all. This is what keeps
+    # containerizing Vault a change to "how the server process is started
+    # and supervised," not "how anything else finds it."
+    network_mode: host
+    volumes:
+      - /etc/vault.d:/vault/config
+      - /opt/vault/data:/vault/file
+      - /var/log/vault:/vault/logs
+    # Overrides the image's own default CMD (["server", "-dev"]) — dev
+    # mode is in-memory and auto-unsealed, completely wrong for this
+    # deployment. Plain "server" lets the image's own entrypoint script
+    # inject "-config=/vault/config" itself, which is exactly where this
+    # compose file already mounts vault.hcl above.
+    command: ["server"]
+    restart: unless-stopped
 EOF
-incus file push "$VAULT_SERVICE" "$VAULT_CONTAINER/etc/systemd/system/vault.service"
-rm -f "$VAULT_SERVICE"
-incus exec "$VAULT_CONTAINER" -- systemctl daemon-reload
-incus exec "$VAULT_CONTAINER" -- systemctl enable vault
-incus exec "$VAULT_CONTAINER" -- systemctl restart vault
+incus file push "$VAULT_COMPOSE" "$VAULT_CONTAINER/opt/vault/docker-compose.yml"
+rm -f "$VAULT_COMPOSE"
+
+log "starting vault (containerized)"
+incus exec "$VAULT_CONTAINER" -- bash -c 'cd /opt/vault && docker compose up -d'
 
 log "waiting for vault API to respond"
 for _ in $(seq 1 30); do
@@ -240,8 +296,20 @@ log "enabling file audit logging"
 if vroot vault audit list -format=json | python3 -c "import json,sys; sys.exit(0 if len(json.load(sys.stdin)) > 0 else 1)"; then
     log "audit logging already enabled, skipping"
 else
-    incus exec "$VAULT_CONTAINER" -- bash -c 'mkdir -p /var/log/vault && chown vault:vault /var/log/vault'
-    vroot vault audit enable file file_path=/var/log/vault/audit.log
+    # /vault/logs, not /var/log/vault directly — the in-container path is
+    # bind-mounted from the host's /var/log/vault below (see the compose
+    # file), and /vault/logs specifically is one of the image's own
+    # conventional paths that its entrypoint auto-chowns to its internal
+    # vault user on every start, same as /vault/config and /vault/file.
+    # A host-side chown here would be meaningless (and was, in fact, a
+    # real bug caught before this ever ran: there's no host-level "vault"
+    # user anymore to chown to now that Vault runs containerized). The
+    # directory itself was already created earlier, before the container
+    # first started (see "creating vault's data/config/tls/log
+    # directories" above) — Docker would auto-create it as root-owned on
+    # first bind-mount otherwise, which the entrypoint's own auto-chown
+    # then still fixes, but creating it up front avoids relying on that.
+    vroot vault audit enable file file_path=/vault/logs/audit.log
 fi
 
 # --- PKI: Vault becomes the internal CA. Everything from here down runs
@@ -315,10 +383,10 @@ print("\n".join(d["ca_chain"]))' > "$TMP_CRT"
     incus file push "$TMP_CRT" "$VAULT_CONTAINER/etc/vault.d/tls/vault.crt"
     incus file push "$TMP_KEY" "$VAULT_CONTAINER/etc/vault.d/tls/vault.key"
     shred -u "$TMP_CRT" "$TMP_KEY" 2>/dev/null || rm -f "$TMP_CRT" "$TMP_KEY"
-    incus exec "$VAULT_CONTAINER" -- bash -c 'chown vault:vault /etc/vault.d/tls/vault.* && chmod 640 /etc/vault.d/tls/vault.key'
+    incus exec "$VAULT_CONTAINER" -- chmod 640 /etc/vault.d/tls/vault.key
 
     log "restarting vault to pick up its new PKI-issued cert (will re-seal — unsealing again)"
-    incus exec "$VAULT_CONTAINER" -- systemctl restart vault
+    incus exec "$VAULT_CONTAINER" -- docker restart vault
     for _ in $(seq 1 30); do
         incus exec "$VAULT_CONTAINER" -- curl -sk -o /dev/null "https://127.0.0.1:8200/v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200" && break
         sleep 2
@@ -351,10 +419,14 @@ d = json.load(sys.stdin)["data"]
 print(d["certificate"])
 print("\n".join(d["ca_chain"]))' > "\$CERT_PATH"
 echo "\$CERT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["private_key"])' > /etc/vault.d/tls/vault.key
-chown vault:vault /etc/vault.d/tls/vault.crt /etc/vault.d/tls/vault.key
 chmod 640 /etc/vault.d/tls/vault.key
 
-systemctl restart vault
+# This renewal script runs on the LXC's own systemd timer (outside
+# docker) — vault itself runs containerized, so "restart" means the
+# container, not a host-level systemd unit. No host-side chown needed
+# either: the container's own entrypoint re-chowns its bind-mounted
+# config directory to its internal vault user on every restart.
+docker restart vault
 for _ in \$(seq 1 30); do
     curl -sk -o /dev/null "https://127.0.0.1:8200/v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200" && break
     sleep 2
@@ -403,6 +475,58 @@ incus file push "$RENEW_TIMER" "$VAULT_CONTAINER/etc/systemd/system/vault-cert-r
 rm -f "$RENEW_TIMER"
 incus exec "$VAULT_CONTAINER" -- systemctl daemon-reload
 incus exec "$VAULT_CONTAINER" -- systemctl enable --now vault-cert-renew.timer
+
+# --- Backfill: import + promote Vault's own image into Harbor's
+# `trusted` project, then repoint the compose file above to pull from
+# there — the exact same one-time pattern already used for Harbor's own
+# v2.15.2 backfill (see registry/10-install.sh). Only actually runs once
+# Harbor exists and is responding: Vault is the very first thing this
+# whole stack deploys, so on a genuinely fresh install Harbor doesn't
+# exist yet the first time this script runs at all — that's the
+# unavoidable exception documented in config/vendor_images.env's header
+# comment, not a bug. Re-running this script again after registry/
+# 10-install.sh has completed is what actually triggers this section.
+REGISTRY_CONTAINER="registry"
+if ! container_exists "$REGISTRY_CONTAINER"; then
+    log "harbor not yet deployed — skipping vault's vendor-image backfill for now (re-run this script after registry/10-install.sh)"
+elif ! incus exec "$REGISTRY_CONTAINER" -- curl -sk -o /dev/null "https://127.0.0.1/api/v2.0/systeminfo"; then
+    log "harbor exists but isn't responding yet — skipping vault's vendor-image backfill for now"
+else
+    log "importing and promoting vault's own vendor image"
+    (cd ../registry && ./import-and-promote-vendor-images.sh vault)
+
+    # Checked against the actual running container's image, not the
+    # compose file's text — same reasoning as Harbor's own equivalent
+    # check: a prior run could rewrite the file and then fail before
+    # `docker compose up -d` ever ran, leaving the file saying "trusted"
+    # while the container is still on the old image.
+    RUNNING_IMAGE="$(incus exec "$VAULT_CONTAINER" -- docker inspect vault --format '{{.Config.Image}}' 2>/dev/null || true)"
+    if [ "$RUNNING_IMAGE" = "${REGISTRY_FQDN}/trusted/vault:${VAULT_VERSION}" ]; then
+        log "vault's own container already runs from trusted, skipping repoint"
+    else
+        log "repointing vault's own compose file to pull from trusted"
+        PULL_TRUSTED_JSON="$(vroot vault kv get -format=json secret/registry/robot-pull-trusted)"
+        PULL_TRUSTED_NAME="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["name"])')"
+        PULL_TRUSTED_SECRET="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["secret"])')"
+
+        incus exec "$VAULT_CONTAINER" -- sed -i \
+            "s|image: hashicorp/vault:${VAULT_VERSION}|image: ${REGISTRY_FQDN}/trusted/vault:${VAULT_VERSION}|" \
+            /opt/vault/docker-compose.yml
+
+        log "logging in as pull-trusted and pulling vault's own new image"
+        incus exec "$VAULT_CONTAINER" -- docker logout "$REGISTRY_FQDN" >/dev/null 2>&1 || true
+        echo "$PULL_TRUSTED_SECRET" | incus exec "$VAULT_CONTAINER" -- docker login "$REGISTRY_FQDN" -u "$PULL_TRUSTED_NAME" --password-stdin
+        incus exec "$VAULT_CONTAINER" -- bash -c 'cd /opt/vault && docker compose pull'
+        incus exec "$VAULT_CONTAINER" -- bash -c 'cd /opt/vault && docker compose up -d'
+
+        log "waiting for vault to come back up on the trusted image"
+        for _ in $(seq 1 30); do
+            incus exec "$VAULT_CONTAINER" -- curl -sk -o /dev/null "https://127.0.0.1:8200/v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200" && break
+            sleep 2
+        done
+        ensure_unsealed
+    fi
+fi
 
 # --- SSO: wire Vault's own oidc auth method against Authentik, if
 # idp/20-provision-oidc.sh has already run (additive, skipped harmlessly
