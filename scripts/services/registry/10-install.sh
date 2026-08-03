@@ -30,7 +30,7 @@ source ../../../config/vendor_images.env
 
 # Pin to a specific release + its published digest (verified before
 # extracting) rather than trusting whatever "latest" resolves to later.
-HARBOR_VERSION="v2.15.2"
+HARBOR_VERSION="v2.14.4"
 HARBOR_TGZ="harbor-online-installer-${HARBOR_VERSION}.tgz"
 HARBOR_SHA256="88f6a7436b31890e8e472972a7433d36b7d6a36de9adeb86337fdc9fe7fb5fa3"
 HARBOR_URL="https://github.com/goharbor/harbor/releases/download/${HARBOR_VERSION}/${HARBOR_TGZ}"
