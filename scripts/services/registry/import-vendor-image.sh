@@ -33,7 +33,19 @@ ROBOT_NAME="$(echo "$CREDS_JSON" | python3 -c 'import json,sys; print(json.load(
 ROBOT_SECRET="$(echo "$CREDS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["secret"])')"
 
 log "pulling ${UPSTREAM_REF} directly from upstream"
-incus exec "$REGISTRY_CONTAINER" -- docker pull "$UPSTREAM_REF"
+# Explicit --platform, not just "docker pull <ref>": for a genuinely
+# multi-arch upstream image (postgres:18.4-alpine is a real manifest
+# list, unlike single-arch images like valkey's own tags here), docker's
+# containerd-snapshotter image store keeps the pulled reference as a
+# multi-platform index rather than reducing it to this host's own
+# platform. Tagging and pushing that index then fails outright ("image
+# ... was found but does not provide any platform") — confirmed live.
+# Pinning the platform to this host's own architecture at pull time
+# avoids ever having an index locally to push in the first place.
+# Derived from the container's own docker daemon, not hardcoded, so this
+# keeps working if this repo is ever deployed on a different arch host.
+PULL_PLATFORM="linux/$(incus exec "$REGISTRY_CONTAINER" -- docker version --format '{{.Server.Arch}}')"
+incus exec "$REGISTRY_CONTAINER" -- docker pull --platform "$PULL_PLATFORM" "$UPSTREAM_REF"
 
 log "tagging as ${QUARANTINE_PROJECT}/${TARGET_REF} and pushing"
 incus exec "$REGISTRY_CONTAINER" -- docker tag "$UPSTREAM_REF" "${REGISTRY_FQDN}/${QUARANTINE_PROJECT}/${TARGET_REF}"
