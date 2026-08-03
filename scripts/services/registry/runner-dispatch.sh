@@ -18,6 +18,19 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
+# Always run the latest committed version of this whole repo, not
+# whatever happened to be rsynced here last — the actual point of
+# pushing secure-infra to GitHub. Fast-forward only: this clone never has
+# local commits of its own, so anything else means something unexpected
+# happened and should fail loudly rather than silently diverge. Output
+# redirected to stderr, not left on stdout — harmless here, but this
+# dispatcher shares its case-statement grammar with n8n-dispatch.sh's
+# pattern, where a stage's stdout is inspected directly by the caller;
+# keeping the convention identical in both avoids that class of bug ever
+# sneaking in here later.
+GIT_SSH_COMMAND="ssh -i ${HOME}/.ssh/secure-infra-deploy-key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+    git -C "$(git rev-parse --show-toplevel)" pull --ff-only origin main >&2
+
 CMD="${SSH_ORIGINAL_COMMAND:-}"
 
 # Only services actually listed in config/vendor_images.env are allowed —

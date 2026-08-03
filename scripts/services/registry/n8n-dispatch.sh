@@ -13,6 +13,19 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
+# Always run the latest committed version of this whole repo, not
+# whatever happened to be rsynced here last — the actual point of
+# pushing secure-infra to GitHub for real change control. Fast-forward
+# only: this clone never has local commits of its own, so anything else
+# means something unexpected happened and should fail loudly rather than
+# silently diverge. Output redirected to stderr specifically, not left on
+# stdout: n8n's own workflow inspects a dispatched stage's stdout
+# directly (comparing evaluate-promotion's output against the literal
+# string "PROMOTE") — anything this pull prints has to stay off stdout or
+# it would corrupt that comparison.
+GIT_SSH_COMMAND="ssh -i ${HOME}/.ssh/secure-infra-deploy-key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+    git -C "$(git rev-parse --show-toplevel)" pull --ff-only origin main >&2
+
 CMD="${SSH_ORIGINAL_COMMAND:-}"
 
 # The one place n8n-controlled input reaches a shell command argument, so
