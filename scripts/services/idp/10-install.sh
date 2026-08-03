@@ -389,9 +389,23 @@ incus file push "$TMP_ROLE_ID" "$IDP_CONTAINER/root/vault-role-id"
 shred -u "$TMP_ROLE_ID" 2>/dev/null || rm -f "$TMP_ROLE_ID"
 incus exec "$IDP_CONTAINER" -- chmod 600 /root/vault-role-id
 
+# A secret_id file existing doesn't mean it's still valid -- if vault
+# was destroyed and recreated (its data, including every previously
+# issued secret_id, doesn't survive that), the file is a stale leftover
+# that will fail to log in. Checking actual validity against the live
+# vault, not just file existence, catches that case.
+IDP_NEED_NEW_SECRET_ID=true
 if incus exec "$IDP_CONTAINER" -- test -f /root/vault-secret-id; then
-    log "authentik already has a vault secret_id, skipping generation"
+    IDP_EXISTING_SECRET_ID="$(incus exec "$IDP_CONTAINER" -- cat /root/vault-secret-id)"
+    IDP_LOOKUP_CODE="$(curl -sk -o /dev/null -w '%{http_code}' -X POST "${VAULT_URL}/v1/auth/approle/role/idp/secret-id/lookup" \
+        -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "{\"secret_id\":\"${IDP_EXISTING_SECRET_ID}\"}")"
+    [ "$IDP_LOOKUP_CODE" = "200" ] && IDP_NEED_NEW_SECRET_ID=false
+fi
+
+if [ "$IDP_NEED_NEW_SECRET_ID" = false ]; then
+    log "authentik's existing vault secret_id is still valid, skipping generation"
 else
+    log "authentik's vault secret_id is missing or no longer valid (e.g. vault was rebuilt), generating a new one"
     IDP_SECRET_ID="$(curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/idp/secret-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
         | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["secret_id"])')"
     TMP_SECRET_ID="$(mktemp)"

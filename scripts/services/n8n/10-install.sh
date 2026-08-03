@@ -343,9 +343,23 @@ incus file push "$TMP_ROLE_ID" "$N8N_CONTAINER/root/vault-role-id"
 shred -u "$TMP_ROLE_ID" 2>/dev/null || rm -f "$TMP_ROLE_ID"
 incus exec "$N8N_CONTAINER" -- chmod 600 /root/vault-role-id
 
+# A secret_id file existing doesn't mean it's still valid -- if vault
+# was destroyed and recreated (its data, including every previously
+# issued secret_id, doesn't survive that), the file is a stale leftover
+# that will fail to log in. Checking actual validity against the live
+# vault, not just file existence, catches that case.
+N8N_NEED_NEW_SECRET_ID=true
 if incus exec "$N8N_CONTAINER" -- test -f /root/vault-secret-id; then
-    log "n8n already has a vault secret_id, skipping generation"
+    N8N_EXISTING_SECRET_ID="$(incus exec "$N8N_CONTAINER" -- cat /root/vault-secret-id)"
+    N8N_LOOKUP_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${VAULT_URL}/v1/auth/approle/role/n8n/secret-id/lookup" \
+        -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "{\"secret_id\":\"${N8N_EXISTING_SECRET_ID}\"}")"
+    [ "$N8N_LOOKUP_CODE" = "200" ] && N8N_NEED_NEW_SECRET_ID=false
+fi
+
+if [ "$N8N_NEED_NEW_SECRET_ID" = false ]; then
+    log "n8n's existing vault secret_id is still valid, skipping generation"
 else
+    log "n8n's vault secret_id is missing or no longer valid (e.g. vault was rebuilt), generating a new one"
     N8N_SECRET_ID="$(curl -s -X POST "${VAULT_URL}/v1/auth/approle/role/n8n/secret-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
         | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["secret_id"])')"
     TMP_SECRET_ID="$(mktemp)"

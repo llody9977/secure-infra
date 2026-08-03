@@ -461,9 +461,23 @@ SECRET_ID_FILE="${DEPLOY_HOME}/.vault-registry-promote-secret-id"
 printf '%s' "$PROMOTE_ROLE_ID" | sudo -u "$DEPLOY_USER" tee "$ROLE_ID_FILE" >/dev/null
 sudo -u "$DEPLOY_USER" chmod 600 "$ROLE_ID_FILE"
 
+# A secret_id file existing doesn't mean it's still valid -- if vault
+# was destroyed and recreated (its data, including every previously
+# issued secret_id, doesn't survive that), the file is a stale leftover
+# that will fail to log in. Checking actual validity against the live
+# vault, not just file existence, catches that case.
+PROMOTE_NEED_NEW_SECRET_ID=true
 if [ -f "$SECRET_ID_FILE" ]; then
-    log "registry-promote already has a vault secret_id, skipping generation"
+    PROMOTE_EXISTING_SECRET_ID="$(cat "$SECRET_ID_FILE")"
+    PROMOTE_LOOKUP_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${VAULT_URL}/v1/auth/approle/role/registry-promote/secret-id/lookup" \
+        -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "{\"secret_id\":\"${PROMOTE_EXISTING_SECRET_ID}\"}")"
+    [ "$PROMOTE_LOOKUP_CODE" = "200" ] && PROMOTE_NEED_NEW_SECRET_ID=false
+fi
+
+if [ "$PROMOTE_NEED_NEW_SECRET_ID" = false ]; then
+    log "registry-promote's existing vault secret_id is still valid, skipping generation"
 else
+    log "registry-promote's vault secret_id is missing or no longer valid (e.g. vault was rebuilt), generating a new one"
     PROMOTE_SECRET_ID="$(curl -s -X POST "${VAULT_URL}/v1/auth/approle/role/registry-promote/secret-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
         | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["secret_id"])')"
     printf '%s' "$PROMOTE_SECRET_ID" | sudo -u "$DEPLOY_USER" tee "$SECRET_ID_FILE" >/dev/null
@@ -521,9 +535,23 @@ incus file push "$TMP_ROLE_ID" "$REGISTRY_CONTAINER/root/vault-role-id"
 shred -u "$TMP_ROLE_ID" 2>/dev/null || rm -f "$TMP_ROLE_ID"
 incus exec "$REGISTRY_CONTAINER" -- chmod 600 /root/vault-role-id
 
+# A secret_id file existing doesn't mean it's still valid -- if vault
+# was destroyed and recreated (its data, including every previously
+# issued secret_id, doesn't survive that), the file is a stale leftover
+# that will fail to log in. Checking actual validity against the live
+# vault, not just file existence, catches that case.
+HARBOR_NEED_NEW_SECRET_ID=true
 if incus exec "$REGISTRY_CONTAINER" -- test -f /root/vault-secret-id; then
-    log "harbor already has a vault secret_id, skipping generation"
+    HARBOR_EXISTING_SECRET_ID="$(incus exec "$REGISTRY_CONTAINER" -- cat /root/vault-secret-id)"
+    HARBOR_LOOKUP_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${VAULT_URL}/v1/auth/approle/role/harbor/secret-id/lookup" \
+        -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "{\"secret_id\":\"${HARBOR_EXISTING_SECRET_ID}\"}")"
+    [ "$HARBOR_LOOKUP_CODE" = "200" ] && HARBOR_NEED_NEW_SECRET_ID=false
+fi
+
+if [ "$HARBOR_NEED_NEW_SECRET_ID" = false ]; then
+    log "harbor's existing vault secret_id is still valid, skipping generation"
 else
+    log "harbor's vault secret_id is missing or no longer valid (e.g. vault was rebuilt), generating a new one"
     HARBOR_SECRET_ID="$(curl -s -X POST "${VAULT_URL}/v1/auth/approle/role/harbor/secret-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
         | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["secret_id"])')"
     TMP_SECRET_ID="$(mktemp)"
