@@ -202,7 +202,20 @@ rm -f "$VAULT_COMPOSE"
 # Determining the real UID/GID from the image itself (not hardcoding
 # "100:1000") so a future Vault version bump can't silently break this
 # if the image ever changes its internal user.
-incus exec "$VAULT_CONTAINER" -- docker pull -q "$VAULT_IMAGE_REF" >/dev/null
+# Conditional, not an unconditional pull every run: once VAULT_IMAGE_REF
+# is repointed to registry.home.arap/trusted/vault:VERSION (after the
+# one-time backfill below has run once), vault genuinely cannot reach
+# Harbor directly at all — same mgmt-zone network restriction already
+# documented at the backfill/repoint section further down, confirmed
+# live ("dial tcp ...:443: i/o timeout"). By the time VAULT_IMAGE_REF
+# says "trusted", the image is already present locally (loaded via
+# export-trusted-image.sh's skopeo-based mechanism during that same
+# backfill), so an unconditional pull here was never actually needed —
+# it happened to work on Docker Hub refs purely because those ARE
+# reachable, masking that this line was never zone-aware.
+if ! incus exec "$VAULT_CONTAINER" -- docker image inspect "$VAULT_IMAGE_REF" >/dev/null 2>&1; then
+    incus exec "$VAULT_CONTAINER" -- docker pull -q "$VAULT_IMAGE_REF" >/dev/null
+fi
 VAULT_IMAGE_UID="$(incus exec "$VAULT_CONTAINER" -- docker run --rm --entrypoint '' "$VAULT_IMAGE_REF" id -u)"
 VAULT_IMAGE_GID="$(incus exec "$VAULT_CONTAINER" -- docker run --rm --entrypoint '' "$VAULT_IMAGE_REF" id -g)"
 log "chowning vault's bind-mounted paths to the image's own uid:gid (${VAULT_IMAGE_UID}:${VAULT_IMAGE_GID})"
