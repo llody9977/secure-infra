@@ -508,6 +508,14 @@ if ! container_exists "$REGISTRY_CONTAINER"; then
     log "harbor not yet deployed — skipping vault's vendor-image backfill for now (re-run this script after registry/10-install.sh)"
 elif ! incus exec "$REGISTRY_CONTAINER" -- curl -sk -o /dev/null "https://127.0.0.1/api/v2.0/systeminfo"; then
     log "harbor exists but isn't responding yet — skipping vault's vendor-image backfill for now"
+elif ! container_exists "defectdojo"; then
+    # The scan step of import-and-promote-vendor-images.sh hard-requires
+    # DefectDojo (26-scan-quarantine-image.sh fetches an API token from
+    # it) — but this repo's own dependency order deploys DefectDojo after
+    # Vault (DefectDojo needs Harbor's trusted project for its own
+    # sidecars, which in turn needed Vault). Same "not yet deployed, skip
+    # for now" pattern as the harbor checks above.
+    log "defectdojo not yet deployed — skipping vault's vendor-image backfill for now (re-run this script after defectdojo/10-install.sh)"
 else
     log "importing and promoting vault's own vendor image"
     (cd ../registry && ./import-and-promote-vendor-images.sh vault)

@@ -255,15 +255,18 @@ fi  # end of "$idp_already_installed" = false — fresh-install-only steps
 # redis) into Harbor's `trusted` project, then repoint /opt/idp/.env to
 # pull from there — same one-time pattern already used for Harbor's own
 # v2.15.2 backfill and Vault's own image (see registry/10-install.sh and
-# vault/10-install.sh). Unlike Harbor and Vault, idp has no bootstrap
-# exception of its own to work around: by the time idp deploys, Vault and
-# Harbor both already exist (see the dependency order this whole round
-# was built around), so this backfill can succeed on idp's very first
-# real run — it just still needs idp itself to be up and responding
-# first, which is why this sits after the fresh-install block above
-# rather than before it.
-log "importing and promoting authentik's own vendor images"
-(cd ../registry && ./import-and-promote-vendor-images.sh idp)
+# vault/10-install.sh). idp has no bootstrap exception of its own for the
+# images themselves (Vault and Harbor both already exist by the time idp
+# deploys) — but the scan step of import-and-promote-vendor-images.sh
+# still hard-requires DefectDojo, which deploys AFTER idp in this round's
+# dependency order (DefectDojo needs Harbor's trusted for its own
+# sidecars). Same "not yet deployed, skip for now" guard as Harbor's and
+# Vault's own equivalent backfills.
+if ! container_exists "defectdojo"; then
+    log "defectdojo not yet deployed — skipping authentik's own vendor-image backfill for now (re-run this script after defectdojo/10-install.sh)"
+else
+    log "importing and promoting authentik's own vendor images"
+    (cd ../registry && ./import-and-promote-vendor-images.sh idp)
 
 # Checked against the actual running containers' images, not the .env
 # file's text — same reasoning as Harbor's and Vault's own equivalent
@@ -325,6 +328,7 @@ else
         [ "$code" = "200" ] && break
         sleep 5
     done
+    fi
 fi
 
 # Additive: also into Vault for a single secrets inventory, same as every
