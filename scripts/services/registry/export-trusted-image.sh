@@ -56,6 +56,26 @@ if [ "$CURRENT_DOCKER_CA" != "$CA_CERT_PEM" ]; then
     chmod 644 "$TMP_DOCKER_CA"
     incus file push "$TMP_DOCKER_CA" "${REGISTRY_CONTAINER}/etc/docker/certs.d/${REGISTRY_FQDN}/ca.crt"
     rm -f "$TMP_DOCKER_CA"
+
+    # Confirmed live: dockerd doesn't pick up a certs.d file added while
+    # already running — a `docker pull` right after writing it still fails
+    # with the exact same "unknown authority" error until the daemon
+    # itself is restarted. Only done here, inside this one-time-per-cert
+    # branch, since restarting docker on this container also stops (and
+    # needs a `docker compose up -d` to bring back) Harbor's own compose
+    # stack, which runs as docker containers on this same host — a real
+    # multi-second disruption to Harbor itself, not something to pay on
+    # every steady-state run of this script.
+    log "restarting docker on ${REGISTRY_CONTAINER} so it picks up the new cert, then bringing harbor's own stack back up"
+    incus exec "$REGISTRY_CONTAINER" -- systemctl restart docker
+    incus exec "$REGISTRY_CONTAINER" -- bash -c "cd /opt/harbor && docker compose up -d"
+    log "waiting for harbor to report healthy again"
+    for _ in $(seq 1 30); do
+        if incus exec "$REGISTRY_CONTAINER" -- curl -sk -o /dev/null "https://127.0.0.1/api/v2.0/systeminfo"; then
+            break
+        fi
+        sleep 2
+    done
 fi
 
 log "pulling ${TRUSTED_REF} on ${REGISTRY_CONTAINER}"
