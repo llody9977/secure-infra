@@ -196,7 +196,21 @@ incus exec "$N8N_CONTAINER" -- curl -skf "https://127.0.0.1:5678/healthz"
 echo
 
 log "confirming the owner account was actually provisioned, not just that the flag was set"
-SETUP_STILL_NEEDED="$(incus exec "$N8N_CONTAINER" -- curl -sk https://127.0.0.1:5678/rest/settings | python3 -c "import json,sys; print(json.load(sys.stdin)['data']['userManagement']['showSetupOnFirstLoad'])")"
+# /healthz succeeding doesn't guarantee every REST route is warmed up yet
+# — confirmed live, the very first check here hit /rest/settings a beat
+# too early and got an empty body (JSON parse error), even though the
+# owner actually had been created correctly. Retrying instead of a single
+# one-shot check.
+SETUP_STILL_NEEDED=""
+for _ in $(seq 1 15); do
+    SETUP_STILL_NEEDED="$(incus exec "$N8N_CONTAINER" -- curl -sk https://127.0.0.1:5678/rest/settings 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin)['data']['userManagement']['showSetupOnFirstLoad'])" 2>/dev/null || true)"
+    [ -n "$SETUP_STILL_NEEDED" ] && break
+    sleep 2
+done
+if [ -z "$SETUP_STILL_NEEDED" ]; then
+    echo "could not read showSetupOnFirstLoad from /rest/settings after retrying — check n8n's own logs" >&2
+    exit 1
+fi
 if [ "$SETUP_STILL_NEEDED" = "True" ]; then
     echo "n8n still reports showSetupOnFirstLoad=true after restart — owner env-var provisioning did not take effect as expected" >&2
     exit 1
