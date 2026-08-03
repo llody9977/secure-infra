@@ -1629,6 +1629,21 @@ returns `200`.
 Deployed via Authentik's own documented docker-compose method
 (server/worker/postgresql/redis) in `mgmt` at `idp.${DOMAIN}:9443`,
 fronted by ingress the same SNI-passthrough way as every other service.
+
+**All 3 of idp's own images now route through Harbor's quarantine→trusted
+pipeline**, matching Harbor's and DefectDojo's own vendor images
+(`config/vendor_images.env`: `authentik-server`, `authentik-postgres`,
+`authentik-redis`). Unlike Harbor and Vault, idp has no bootstrap
+exception of its own — by the time idp deploys, Vault and Harbor both
+already exist, so the backfill+repoint (mirroring Harbor's own v2.15.2
+backfill) can succeed on idp's very first real run rather than needing a
+later separate pass. `POSTGRES_IMAGE`/`REDIS_IMAGE` env vars were added
+to the compose file (previously hardcoded `postgres:18.4-alpine`/
+`valkey/valkey:9.1.0-alpine` directly in the YAML) specifically so the
+repoint step is a plain `.env` edit, the same mechanism `AUTHENTIK_IMAGE`/
+`AUTHENTIK_TAG` already used — no `sed`-ing the compose file itself
+needed, unlike Harbor's own repoint.
+
 Two real bugs found standing it up, both fixed in `idp/10-install.sh`:
 
 - **postgres:18's image fatally rejects the classic

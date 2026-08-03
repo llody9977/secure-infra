@@ -26,11 +26,13 @@ source ../../../config/networks/zones.env
 source ../../../config/dns/hosts.env
 source ../../../config/idp.env
 source ../../../config/vault.env
+source ../../../config/vendor_images.env
 
 IDP_CONTAINER="idp"
 IDP_ZONE="$(host_entry_for "$IDP_CONTAINER" | cut -d: -f1)"
 IDP_ADDRESS="$(resolve_host_ip "$IDP_CONTAINER")"
 IDP_FQDN="idp.${DOMAIN}"
+REGISTRY_FQDN="registry.${DOMAIN}"
 
 if container_exists "$IDP_CONTAINER"; then
     log "container '$IDP_CONTAINER' already exists, skipping create"
@@ -87,7 +89,7 @@ COMPOSE_FILE="$(mktemp)"
 cat > "$COMPOSE_FILE" <<'EOF'
 services:
   postgresql:
-    image: postgres:18.4-alpine
+    image: ${POSTGRES_IMAGE}
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -d ${PG_DB:-authentik} -U ${PG_USER:-authentik}"]
@@ -113,7 +115,7 @@ services:
       POSTGRES_DB: ${PG_DB:-authentik}
 
   redis:
-    image: valkey/valkey:9.1.0-alpine
+    image: ${REDIS_IMAGE}
     command: --save 60 1 --loglevel warning
     restart: unless-stopped
     healthcheck:
@@ -198,10 +200,19 @@ EOF
 incus file push "$COMPOSE_FILE" "$IDP_CONTAINER/opt/idp/docker-compose.yml"
 rm -f "$COMPOSE_FILE"
 
+# Bootstrap defaults — straight from upstream, same exception every other
+# service's first deploy already has (config/vendor_images.env's header
+# comment): a fresh install can't pull from Harbor's `trusted` project
+# before anything has ever been promoted there. The backfill+repoint
+# section after idp is up (below) is what switches these to `trusted`
+# once that's actually happened, matching Vault's and Harbor's own
+# established pattern rather than trying to be correct in one shot here.
 ENV_FILE="$(mktemp)"
 cat > "$ENV_FILE" <<EOF
 AUTHENTIK_IMAGE=${AUTHENTIK_IMAGE}
 AUTHENTIK_TAG=${AUTHENTIK_VERSION}
+POSTGRES_IMAGE=postgres:18.4-alpine
+REDIS_IMAGE=valkey/valkey:9.1.0-alpine
 PG_PASS=${AUTHENTIK_PG_PASSWORD}
 AUTHENTIK_SECRET_KEY=${AUTHENTIK_SECRET_KEY}
 AUTHENTIK_ERROR_REPORTING__ENABLED=false
@@ -239,6 +250,82 @@ incus exec "$IDP_CONTAINER" -- chmod 600 /root/idp-bootstrap-token
 rm -f "$TMP_TOKEN_FILE"
 
 fi  # end of "$idp_already_installed" = false — fresh-install-only steps
+
+# --- Backfill: import + promote idp's own 3 images (server, postgres,
+# redis) into Harbor's `trusted` project, then repoint /opt/idp/.env to
+# pull from there — same one-time pattern already used for Harbor's own
+# v2.15.2 backfill and Vault's own image (see registry/10-install.sh and
+# vault/10-install.sh). Unlike Harbor and Vault, idp has no bootstrap
+# exception of its own to work around: by the time idp deploys, Vault and
+# Harbor both already exist (see the dependency order this whole round
+# was built around), so this backfill can succeed on idp's very first
+# real run — it just still needs idp itself to be up and responding
+# first, which is why this sits after the fresh-install block above
+# rather than before it.
+log "importing and promoting authentik's own vendor images"
+(cd ../registry && ./import-and-promote-vendor-images.sh idp)
+
+# Checked against the actual running containers' images, not the .env
+# file's text — same reasoning as Harbor's and Vault's own equivalent
+# checks: a prior run could rewrite the file and then fail before
+# `docker compose up -d` ever ran, leaving the file saying "trusted"
+# while the containers are still on the old images. Requires all 3,
+# not just one — a partial repoint would otherwise look "done" and never
+# finish.
+IDP_IMAGE_COUNT="$(echo "$VENDOR_IMAGES" | grep -c '^idp:')"
+IDP_RUNNING_FROM_TRUSTED="$(incus exec "$IDP_CONTAINER" -- bash -c "cd /opt/idp && docker compose ps --format '{{.Image}}' | grep -c '${REGISTRY_FQDN}/trusted/' || true")"
+log "checking whether authentik's containers are already running from trusted (${IDP_RUNNING_FROM_TRUSTED:-0}/${IDP_IMAGE_COUNT})"
+if [ "${IDP_RUNNING_FROM_TRUSTED:-0}" -eq "$IDP_IMAGE_COUNT" ]; then
+    log "authentik's containers already run from trusted, skipping repoint"
+else
+    log "repointing authentik's own .env to pull from trusted"
+    VAULT_ADDRESS_FOR_BACKFILL="$(resolve_host_ip vault)"
+    VAULT_URL_FOR_BACKFILL="https://${VAULT_ADDRESS_FOR_BACKFILL}:8200"
+    VAULT_ROOT_TOKEN_FOR_BACKFILL="$(incus exec vault -- python3 -c "import json; print(json.load(open('/root/vault-init-credentials.json'))['root_token'])")"
+    PULL_TRUSTED_JSON="$(curl -sk "${VAULT_URL_FOR_BACKFILL}/v1/secret/data/registry/robot-pull-trusted" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN_FOR_BACKFILL}")"
+    PULL_TRUSTED_NAME="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["name"])')"
+    PULL_TRUSTED_SECRET="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["secret"])')"
+
+    # Tags derived from config/vendor_images.env itself (not hardcoded
+    # here a second time) so there's exactly one place to update when any
+    # of idp's 3 pinned versions change, matching Harbor's own equivalent
+    # loop in registry/10-install.sh.
+    SED_ARGS=()
+    for entry in $VENDOR_IMAGES; do
+        entry_service="${entry%%:*}"
+        [ "$entry_service" = "idp" ] || continue
+        rest="${entry#*:}"
+        image_name="${rest%%:*}"
+        upstream_ref="${rest#*:}"
+        tag="${upstream_ref##*:}"
+        case "$image_name" in
+            authentik-server)
+                SED_ARGS+=(-e "s|^AUTHENTIK_IMAGE=.*|AUTHENTIK_IMAGE=${REGISTRY_FQDN}/trusted/${image_name}|")
+                SED_ARGS+=(-e "s|^AUTHENTIK_TAG=.*|AUTHENTIK_TAG=${tag}|")
+                ;;
+            authentik-postgres)
+                SED_ARGS+=(-e "s|^POSTGRES_IMAGE=.*|POSTGRES_IMAGE=${REGISTRY_FQDN}/trusted/${image_name}:${tag}|")
+                ;;
+            authentik-redis)
+                SED_ARGS+=(-e "s|^REDIS_IMAGE=.*|REDIS_IMAGE=${REGISTRY_FQDN}/trusted/${image_name}:${tag}|")
+                ;;
+        esac
+    done
+    incus exec "$IDP_CONTAINER" -- sed -i "${SED_ARGS[@]}" /opt/idp/.env
+
+    log "logging in as pull-trusted and pulling authentik's new images (while it's still up to serve them)"
+    incus exec "$IDP_CONTAINER" -- docker logout "$REGISTRY_FQDN" >/dev/null 2>&1 || true
+    echo "$PULL_TRUSTED_SECRET" | incus exec "$IDP_CONTAINER" -- docker login "$REGISTRY_FQDN" -u "$PULL_TRUSTED_NAME" --password-stdin
+    incus exec "$IDP_CONTAINER" -- bash -c 'cd /opt/idp && docker compose pull'
+    incus exec "$IDP_CONTAINER" -- bash -c 'cd /opt/idp && docker compose up -d'
+
+    log "waiting for authentik to come back up on the trusted images"
+    for _ in $(seq 1 60); do
+        code="$(incus exec "$IDP_CONTAINER" -- curl -sk -o /dev/null -w '%{http_code}' https://localhost:9443/-/health/ready/ || true)"
+        [ "$code" = "200" ] && break
+        sleep 5
+    done
+fi
 
 # Additive: also into Vault for a single secrets inventory, same as every
 # other service's admin credential in this repo (Harbor, DefectDojo).
