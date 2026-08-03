@@ -200,7 +200,7 @@ sudo ./incus/10-install.sh
 # GitHub App" below), then copy its private key onto this host before
 # running the script — vault/10-install.sh must have already run, since
 # the key goes into Vault, not onto the runner's own disk:
-#   scp ~/Downloads/<app-name>.*.private-key.pem <this-host>:secure-pipeline-runner-key.pem
+#   scp ~/Downloads/<app-name>.*.private-key.pem <this-host>:secure-infra-runner-key.pem
 ./runner/10-install.sh
 
 ./llm/10-install.sh       # pulls a multi-GB model on first run — takes a while
@@ -362,7 +362,7 @@ once, by hand, through GitHub's UI (private key generation isn't scriptable):
    `github.com/settings/installations/<id>`).
 6. Put `GITHUB_APP_ID` and `GITHUB_APP_INSTALLATION_ID` in
    `config/runner.env`, copy the private key onto the target host as
-   `secure-pipeline-runner-key.pem` in the deploying user's home directory,
+   `secure-infra-runner-key.pem` in the deploying user's home directory,
    then run `runner/10-install.sh` (requires `vault/10-install.sh` to have
    already run) — it writes the key into Vault, not onto the runner
    container's own disk, deletes the host-side copy once it's confirmed

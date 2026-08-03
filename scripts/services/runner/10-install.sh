@@ -27,7 +27,7 @@ REGISTRY_FQDN="registry.${DOMAIN}"
 VAULT_ADDRESS="$(resolve_host_ip vault)"
 VAULT_URL="https://${VAULT_ADDRESS}:8200"
 VAULT_KV_PATH="secret/data/runner/github-app-key"
-PRIVATE_KEY_SRC="$HOME/secure-pipeline-runner-key.pem"
+PRIVATE_KEY_SRC="$HOME/secure-infra-runner-key.pem"
 
 if container_exists "$RUNNER_CONTAINER"; then
     log "container '$RUNNER_CONTAINER' already exists, skipping create"
@@ -128,7 +128,7 @@ if [ "$KEY_HTTP_CODE" = "200" ]; then
 else
     if [ ! -f "$PRIVATE_KEY_SRC" ]; then
         echo "Missing $PRIVATE_KEY_SRC — copy the GitHub App's private key here first:" >&2
-        echo "  scp ~/Downloads/secure-pipeline-runner.*.private-key.pem <this-host>:secure-pipeline-runner-key.pem" >&2
+        echo "  scp ~/Downloads/secure-infra-runner.*.private-key.pem <this-host>:secure-infra-runner-key.pem" >&2
         exit 1
     fi
     log "writing the GitHub App private key into vault (never committed to git, never touches the runner's own disk)"
