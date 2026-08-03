@@ -37,6 +37,27 @@ CREDS_JSON="$(curl -sk "${VAULT_URL}/v1/secret/data/registry/robot-pull-trusted"
 ROBOT_NAME="$(echo "$CREDS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["name"])')"
 ROBOT_SECRET="$(echo "$CREDS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["secret"])')"
 
+# Docker's own registry-TLS trust is entirely separate from the OS trust
+# store trust_internal_ca() manages — confirmed live: plain `curl` against
+# registry.home.arap from inside this very container already succeeds
+# (system trust store is fine, set up earlier), but `docker pull` against
+# the exact same host still fails with "x509: certificate signed by
+# unknown authority", since Docker only ever consults
+# /etc/docker/certs.d/<host>/ca.crt for a given registry host, never the
+# system bundle. This was never caught until this script actually ran for
+# real against a fresh container.
+CA_CERT_PEM="$(curl -sk "${VAULT_URL}/v1/pki/ca/pem")"
+echo "$CA_CERT_PEM" | openssl x509 -noout >/dev/null 2>&1 || { echo "export-trusted-image.sh: not a valid certificate from vault: ${CA_CERT_PEM}" >&2; exit 1; }
+incus exec "$REGISTRY_CONTAINER" -- mkdir -p "/etc/docker/certs.d/${REGISTRY_FQDN}"
+CURRENT_DOCKER_CA="$(incus exec "$REGISTRY_CONTAINER" -- cat "/etc/docker/certs.d/${REGISTRY_FQDN}/ca.crt" 2>/dev/null || true)"
+if [ "$CURRENT_DOCKER_CA" != "$CA_CERT_PEM" ]; then
+    TMP_DOCKER_CA="$(mktemp)"
+    echo "$CA_CERT_PEM" > "$TMP_DOCKER_CA"
+    chmod 644 "$TMP_DOCKER_CA"
+    incus file push "$TMP_DOCKER_CA" "${REGISTRY_CONTAINER}/etc/docker/certs.d/${REGISTRY_FQDN}/ca.crt"
+    rm -f "$TMP_DOCKER_CA"
+fi
+
 log "pulling ${TRUSTED_REF} on ${REGISTRY_CONTAINER}"
 incus exec "$REGISTRY_CONTAINER" -- docker logout "$REGISTRY_FQDN" >/dev/null 2>&1 || true
 echo "$ROBOT_SECRET" | incus exec "$REGISTRY_CONTAINER" -- docker login "$REGISTRY_FQDN" -u "$ROBOT_NAME" --password-stdin
