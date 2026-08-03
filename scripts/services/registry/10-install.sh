@@ -32,7 +32,7 @@ source ../../../config/vendor_images.env
 # extracting) rather than trusting whatever "latest" resolves to later.
 HARBOR_VERSION="v2.14.4"
 HARBOR_TGZ="harbor-online-installer-${HARBOR_VERSION}.tgz"
-HARBOR_SHA256="88f6a7436b31890e8e472972a7433d36b7d6a36de9adeb86337fdc9fe7fb5fa3"
+HARBOR_SHA256="bf35a27f216e2753b2472b2502081af1252e29405edecbec8dbd88a60c3b87c1"
 HARBOR_URL="https://github.com/goharbor/harbor/releases/download/${HARBOR_VERSION}/${HARBOR_TGZ}"
 
 REGISTRY_CONTAINER="registry"
