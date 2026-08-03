@@ -302,7 +302,18 @@ else
     done
 
     log "recreating defectdojo's stack (images already local via the export step above, no pull needed or possible)"
-    incus exec "$DEFECTDOJO_CONTAINER" -- bash -c 'cd /opt/defectdojo && docker compose -f docker-compose.yml -f docker-compose.override.https.yml up -d'
+    # Retries once on failure: docker compose recreating several services
+    # at once can lose a rename-then-recreate race on a container name
+    # (confirmed live -- "up -d" failed with "name ... already in use by
+    # container <id>", where <id> was that exact service's own
+    # just-renamed old container, not yet fully torn down when compose
+    # tried to create the replacement under the original name). The old
+    # container does finish being removed moments later regardless of
+    # this command's own exit code, so simply re-running the identical,
+    # idempotent command resolves it without needing to hand-diagnose or
+    # manually clean up orphaned containers.
+    incus exec "$DEFECTDOJO_CONTAINER" -- bash -c 'cd /opt/defectdojo && docker compose -f docker-compose.yml -f docker-compose.override.https.yml up -d' \
+        || incus exec "$DEFECTDOJO_CONTAINER" -- bash -c 'cd /opt/defectdojo && docker compose -f docker-compose.yml -f docker-compose.override.https.yml up -d'
 
     log "waiting for defectdojo to come back up"
     for _ in $(seq 1 30); do
