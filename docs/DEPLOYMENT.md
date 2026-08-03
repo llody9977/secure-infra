@@ -513,6 +513,49 @@ the old per-service host-port proxy device, was removed when that
 consolidation happened). A LAN browser was never supposed to type that
 port at all — the log line just never got updated to say so.
 
+**Three more real bugs surfaced actually deploying this, in sequence —
+each looked fixed after the previous script run reported success, and
+each turned out not to be:**
+
+1. **`DD_ALLOWED_HOSTS` never actually updates on an already-installed
+   instance.** The whole `.env`-writing block only runs inside the
+   fresh-install branch (`defectdojo_already_installed = false`) — since
+   DefectDojo was already deployed from earlier in this project, adding
+   `DEFECTDOJO_EXTERNAL_FQDN` to that block did nothing on a re-run.
+   `aspm.${DOMAIN}` 400'd with Django's own `ALLOWED_HOSTS` rejection even
+   after DNS and ingress were both confirmed correct. Fixed with a
+   separate check that runs regardless of install state, touching only
+   that one `.env` line (never the secrets alongside it, which must not
+   rotate on a re-run).
+2. **`docker compose restart` doesn't re-read `.env` at all.** The first
+   fix for (1) used `restart` to apply the new value — confirmed live via
+   `docker exec ... env` that the running container kept the *old*
+   `DD_ALLOWED_HOSTS` regardless, since `restart` just restarts the
+   existing process with whatever environment it was originally created
+   with. Only `docker compose up -d` (recreating the container) actually
+   re-reads `.env` — fixed by switching to that, using the same
+   `-f docker-compose.yml -f docker-compose.override.https.yml`
+   combination the stack is normally started with.
+3. **Docker's own registry-TLS trust is entirely separate from the OS
+   trust store**, discovered while testing DefectDojo's "pull from
+   trusted" path (`export-trusted-image.sh`) for the first time end to
+   end — this exact code path (a `docker pull` *from* `registry.${DOMAIN}`
+   on the `registry` container itself) had never actually been exercised
+   before; every other script only ever `docker push`es there, or pulls
+   from an unrelated upstream. Plain `curl` against the registry from
+   that same container already succeeded (its system trust store was
+   already fine), but `docker pull` failed with `x509: certificate signed
+   by unknown authority` regardless, since Docker only ever consults
+   `/etc/docker/certs.d/<host>/ca.crt`, never the OS bundle. Writing that
+   file alone wasn't enough either — confirmed live that dockerd doesn't
+   pick up a certs.d file added while already running, and only a full
+   `systemctl restart docker` did. That restart also stops Harbor's own
+   compose stack (which runs as docker containers on this same
+   `registry` LXC container) — `export-trusted-image.sh` now brings that
+   back up and waits for it to report healthy again immediately after,
+   and only pays this cost once (inside the same branch that installs
+   the cert for the first time), not on every steady-state run.
+
 ## Note on DefectDojo's docker-compose.yml gaps
 
 Two real gaps in DefectDojo 3.1.305's own `docker-compose.yml`/entrypoint
