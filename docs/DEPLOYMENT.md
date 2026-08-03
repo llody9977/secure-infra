@@ -1738,15 +1738,50 @@ was just "redirect if not logged in," not a common embedding page).
   Harbor-style same-process extension): Vault's web UI keeps its auth
   token in the browser's own `localStorage` and sends it as a header —
   there is no cookie or any other server-visible signal nginx could check
-  on first page load. So this redirects *unconditionally* on every visit
-  to `/`: a static page calls Vault's own `auth/oidc/oidc/auth_url` API,
-  reads back the dynamic PKCE/state URL, and sends the browser there. In
-  practice this is invisible whenever Authentik's own (cookie-based)
-  session is still warm — the whole round trip completes silently with
-  no credential prompt, confirmed live. On any failure it falls back to
-  Vault's normal UI. Needs an actual nginx in front (unlike Harbor)
-  because reading that dynamic auth_url response is something a bare
-  static redirect can't do.
+  on first page load, so a Harbor-style conditional check isn't possible
+  here at all.
+
+  **First version, and why it was wrong.** A static page called Vault's
+  own `auth/oidc/oidc/auth_url` API itself, read back the dynamic
+  PKCE/state URL, and did a plain top-level `window.location.href`
+  redirect straight to Authentik. This looked right — Authentik's own
+  session being warm meant the whole thing completed silently — until a
+  real login produced `Error: Cannot read properties of null (reading
+  'postMessage')` on Vault's side. Root-caused by extracting and reading
+  Vault's actual shipped UI JavaScript for this exact version (not
+  guessed): Vault's OIDC login is fundamentally a **popup**-based flow —
+  its real "Sign in" button opens the IdP in a popup via `window.open`,
+  and the IdP's redirect back to Vault's own
+  `/ui/vault/auth/oidc/oidc/callback` route unconditionally calls
+  `window.opener.postMessage(...)` to hand the result back to the tab
+  that opened it, then closes itself. Redirecting the *top-level page*
+  straight to Authentik (what this used to do) means that callback route
+  never runs inside a popup at all — `window.opener` is `null`, and
+  Vault's own code crashes exactly as observed.
+
+  Reimplementing Vault's popup + postMessage handshake was considered,
+  and so was going further and reimplementing session establishment
+  entirely (bypassing Vault's broken-for-this-case callback route,
+  completing the OAuth exchange directly, and seeding a valid session by
+  hand). Both were explicitly rejected after tracing the real cost:
+  Vault's session is a single `localStorage` entry
+  (`vault-<mount>☃<clusterId>`, `☃` genuinely being the field separator)
+  whose value requires a `token/lookup-self` call for display metadata
+  and an Ember-data-managed `clusterId` with no documented, stable way to
+  obtain it — every bit of this is Vault's own private UI implementation
+  detail, not a public API, and a future Vault upgrade could silently
+  change any of it with zero warning until it's actually hit.
+
+  **What it does instead**: `location = /` on the sidecar returns a
+  plain `302` to Vault's own real login page with OIDC pre-selected —
+  `/ui/vault/auth?with=oidc&role=default` (`?with=` and `&role=` are
+  Vault's own documented query params for this). The user sees Vault's
+  real page with OIDC already chosen, not a confusing method chooser, and
+  one click on Vault's own already-correct "Sign in" button runs Vault's
+  own real popup + postMessage + session-persistence code, completely
+  unmodified. One extra click compared to a fully silent redirect, in
+  exchange for zero custom login logic to maintain and zero dependency on
+  Vault's undocumented internals.
 
   The sidecar's own port took two tries to get right. It first went on
   8201, which collides with Vault's own Raft/cluster port

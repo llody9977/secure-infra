@@ -522,78 +522,46 @@ HCLEOF
         log "vault's oidc auth is now wired to authentik — root token / AppRole logins still work unchanged"
     fi
 
-    # Auto-redirect straight to Authentik when loading Vault's UI,
-    # skipping Vault's own "choose your login method" screen entirely —
-    # same intent as Harbor's equivalent redirect (registry/10-
-    # install.sh), but a genuinely different mechanism: Vault's web UI
-    # does not use a cookie for its session at all — it keeps the auth
-    # token in the browser's own localStorage and sends it as a header
-    # on API calls, so there's nothing server-visible to check on the
-    # very first page load. Given that, this redirects UNCONDITIONALLY
-    # on every visit to "/" rather than trying to detect "already logged
-    # in" — in practice this is invisible whenever Authentik's own
-    # (cookie-based, server-visible) session is still warm, since it
-    # completes the whole round trip silently without prompting for
-    # credentials again (confirmed live for Harbor's equivalent flow).
-    # On any failure (Vault's own auth_url call failing, network hiccup)
-    # it falls back to Vault's normal UI.
+    # Send the browser straight to Vault's OWN real login page with OIDC
+    # already pre-selected (Vault's UI supports this via documented query
+    # params: ?with=<mount>&role=<role>), rather than trying to complete
+    # the OIDC handshake ourselves. This replaces an earlier, broken
+    # design: Vault's OIDC login is a POPUP-based flow — clicking "Sign
+    # in" opens a popup, the IdP redirects the popup back to Vault's own
+    # /ui/vault/auth/oidc/oidc/callback route, and THAT route unconditionally
+    # calls `window.opener.postMessage(...)` (confirmed by extracting and
+    # reading Vault's actual shipped UI JS for this exact version) to hand
+    # the result back to the tab that opened it, then closes itself. A
+    # plain top-level redirect straight to the IdP (what this used to do)
+    # means that callback page never runs inside a popup at all, so
+    # `window.opener` is null and Vault's own JS crashes with "Cannot read
+    # properties of null (reading 'postMessage')" — confirmed live, this
+    # is exactly the error that surfaced. Reimplementing Vault's popup +
+    # postMessage handshake and its entire session-persistence internals
+    # (a specific localStorage key format keyed on an Ember-data-managed
+    # cluster ID, none of it a documented or version-stable API) was
+    # considered and deliberately rejected — real risk of silently
+    # breaking on any future Vault upgrade, with no warning until it's
+    # hit. This is the safer trade: one extra click on Vault's own real
+    # page (which already has OIDC pre-selected, not a confusing method
+    # chooser), and Vault's own already-correct popup code does everything
+    # from there — zero custom login logic to maintain.
     #
-    # Needs an actual nginx in front of Vault, unlike Harbor: the
-    # redirect has to call Vault's own auth_url API and read the
-    # *dynamic* PKCE/state response before it knows where to send the
-    # browser, which a bare static redirect can't do. Deliberately does
-    # NOT touch Vault's own existing listener at all — nginx listens on
-    # a brand new port (8202) and proxies everything except this one
-    # redirect page straight through to Vault's real, completely
-    # unchanged port 8200, so every existing AppRole login, PKI
-    # issuance, and host-side script in this repo that talks to
-    # vault:8200 directly keeps working with zero risk. Only ingress's
-    # own SNI mapping for the browser-facing hostname needs to change
-    # (see ingress/10-install.sh) — nothing else.
+    # Still needs an actual nginx in front of Vault (not just a bare
+    # redirect rule on Vault's own listener, which doesn't support one):
+    # nginx listens on a brand new port (8202) and proxies everything
+    # except this one redirect straight through to Vault's real,
+    # completely unchanged port 8200, so every existing AppRole login,
+    # PKI issuance, and host-side script in this repo that talks to
+    # vault:8200 directly keeps working with zero risk. Only ingress's own
+    # SNI mapping for the browser-facing hostname needs to change (see
+    # ingress/10-install.sh) — nothing else.
     if incus exec "$VAULT_CONTAINER" -- dpkg -s nginx-core >/dev/null 2>&1; then
         log "vault's sso-redirect nginx sidecar already installed, skipping"
     else
         log "installing vault's sso-redirect nginx sidecar"
         incus exec "$VAULT_CONTAINER" -- bash -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y nginx-core'
     fi
-
-    VAULT_SSO_REDIRECT_HTML="$(mktemp)"
-    cat > "$VAULT_SSO_REDIRECT_HTML" <<'HTMLEOF'
-<!DOCTYPE html>
-<html>
-<head><title>Redirecting to sign-in...</title></head>
-<body>
-<script>
-fetch('/v1/auth/oidc/oidc/auth_url', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({role: 'default', redirect_uri: window.location.origin + '/ui/vault/auth/oidc/oidc/callback'})
-})
-.then(function(r) { return r.json(); })
-.then(function(data) {
-    if (data && data.data && data.data.auth_url) {
-        window.location.href = data.data.auth_url;
-    } else {
-        window.location.href = '/ui/';
-    }
-})
-.catch(function() {
-    window.location.href = '/ui/';
-});
-</script>
-</body>
-</html>
-HTMLEOF
-    chmod 644 "$VAULT_SSO_REDIRECT_HTML"
-    incus exec "$VAULT_CONTAINER" -- mkdir -p /var/www/vault-sso-redirect
-    REMOTE_SSO_REDIRECT_HTML="$(incus exec "$VAULT_CONTAINER" -- cat /var/www/vault-sso-redirect/index.html 2>/dev/null || true)"
-    if [ "$REMOTE_SSO_REDIRECT_HTML" = "$(cat "$VAULT_SSO_REDIRECT_HTML")" ]; then
-        log "vault's sso-redirect page already in place, skipping"
-    else
-        incus file push "$VAULT_SSO_REDIRECT_HTML" "$VAULT_CONTAINER/var/www/vault-sso-redirect/index.html"
-        log "vault's sso-redirect page installed"
-    fi
-    rm -f "$VAULT_SSO_REDIRECT_HTML"
 
     VAULT_SSO_NGINX_CONF="$(mktemp)"
     cat > "$VAULT_SSO_NGINX_CONF" <<EOF
@@ -605,8 +573,7 @@ server {
     ssl_protocols TLSv1.2 TLSv1.3;
 
     location = / {
-        root /var/www/vault-sso-redirect;
-        try_files /index.html =404;
+        return 302 https://\$http_host/ui/vault/auth?with=oidc&role=default;
     }
 
     location / {
@@ -633,6 +600,7 @@ EOF
     else
         incus file push "$VAULT_SSO_NGINX_CONF" "$VAULT_CONTAINER/etc/nginx/conf.d/vault-sso-redirect.conf"
         incus exec "$VAULT_CONTAINER" -- rm -f /etc/nginx/sites-enabled/default
+        incus exec "$VAULT_CONTAINER" -- rm -rf /var/www/vault-sso-redirect
         incus exec "$VAULT_CONTAINER" -- nginx -t
         incus exec "$VAULT_CONTAINER" -- systemctl enable --now nginx
         incus exec "$VAULT_CONTAINER" -- systemctl reload nginx
