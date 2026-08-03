@@ -530,18 +530,22 @@ else
         log "vault's own container already runs from trusted, skipping repoint"
     else
         log "repointing vault's own compose file to pull from trusted"
-        PULL_TRUSTED_JSON="$(vroot vault kv get -format=json secret/registry/robot-pull-trusted)"
-        PULL_TRUSTED_NAME="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["name"])')"
-        PULL_TRUSTED_SECRET="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["secret"])')"
-
         incus exec "$VAULT_CONTAINER" -- sed -i \
             "s|image: hashicorp/vault:${VAULT_VERSION}|image: ${REGISTRY_FQDN}/trusted/vault:${VAULT_VERSION}|" \
             /opt/vault/docker-compose.yml
 
-        log "logging in as pull-trusted and pulling vault's own new image"
-        incus exec "$VAULT_CONTAINER" -- docker logout "$REGISTRY_FQDN" >/dev/null 2>&1 || true
-        echo "$PULL_TRUSTED_SECRET" | incus exec "$VAULT_CONTAINER" -- docker login "$REGISTRY_FQDN" -u "$PULL_TRUSTED_NAME" --password-stdin
-        incus exec "$VAULT_CONTAINER" -- bash -c 'cd /opt/vault && docker compose pull'
+        # Not a direct docker login/pull from inside the vault container:
+        # confirmed live ("context deadline exceeded" pulling
+        # registry.home.arap) that vault sits in the same mgmt zone as
+        # defectdojo, with the exact same network restriction already
+        # documented in export-trusted-image.sh's own header comment --
+        # cicd-trusted's ACL only lets the ingress zone reach 443, so
+        # mgmt-zone containers have no direct path to Harbor at all. This
+        # code path had simply never executed for real before now (every
+        # prior Vault deploy this session skipped it, waiting on Harbor
+        # or DefectDojo to exist first). Using the same incus-file-based
+        # export mechanism already built for DefectDojo instead.
+        (cd ../registry && ./export-trusted-image.sh "vault:${VAULT_VERSION}" "$VAULT_CONTAINER")
         incus exec "$VAULT_CONTAINER" -- bash -c 'cd /opt/vault && docker compose up -d'
 
         log "waiting for vault to come back up on the trusted image"
