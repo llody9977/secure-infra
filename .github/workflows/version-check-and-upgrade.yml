@@ -1,0 +1,169 @@
+name: version-check-and-upgrade
+
+# secure-infra's own CI/CD for the 4 services this repo currently
+# routes through Harbor's quarantine->trusted pipeline (vault, harbor,
+# defectdojo, idp) -- lives here, not in secure-pipeline, since this is
+# about secure-infra's own pinned dependencies, not application image
+# builds. Two genuinely separate jobs, not one automatic pipeline:
+#
+#   - check: a scheduled, read-only poll of each project's real upstream
+#     releases, reported in the run's own summary. Never changes
+#     anything or reaches the LAN -- runs on a plain GitHub-hosted
+#     runner, not the self-hosted one.
+#   - deploy: a workflow_dispatch a human triggers explicitly, supplying
+#     both the service and the exact target version. That input IS the
+#     review/approval gate -- there is no automatic path from "check
+#     found a new version" to "deploy ran it". Needs the self-hosted
+#     runner (inside cicd-trusted) to reach the NUC over SSH.
+#
+# "Container images only, nothing else" (the explicit scope this was
+# built to): deploy only ever updates a pinned version string and
+# triggers a re-run of that one service's own 10-install.sh -- it never
+# touches network ACLs, Vault policies, or any other config directly.
+# Re-running 10-install.sh still re-applies its own idempotent
+# ACL/policy logic regardless, same as any manually-triggered re-run
+# already does; that's just not what this workflow itself is reasoning
+# about or deciding.
+on:
+  schedule:
+    # Weekly -- these are infrastructure dependencies, not something that
+    # changes on every commit to this repo.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      service:
+        description: "Which service to deploy/upgrade"
+        required: true
+        type: choice
+        options:
+          - vault
+          - harbor
+          - defectdojo
+          - idp
+      target_version:
+        description: "Target version (e.g. v2.15.2, 3.1.305, 2026.5.6, 2.0.3) -- exact tag to deploy, from the upstream project's own releases"
+        required: true
+        type: string
+
+jobs:
+  check:
+    # Only runs for the scheduled trigger -- workflow_dispatch already
+    # means a human picked a specific version, so there's nothing to
+    # "check" in that case.
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check each service's real upstream latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "## Version check ($(date -u +%Y-%m-%d))" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Service | Pinned | Latest upstream |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+
+          HARBOR_PINNED="$(grep -oP 'HARBOR_VERSION="\K[^"]+' scripts/services/registry/10-install.sh)"
+          HARBOR_LATEST="$(gh api repos/goharbor/harbor/releases --jq '[.[] | select(.prerelease == false and (.tag_name | contains("-rc") | not))][0].tag_name')"
+          echo "| Harbor | ${HARBOR_PINNED} | ${HARBOR_LATEST} |" >> "$GITHUB_STEP_SUMMARY"
+
+          DEFECTDOJO_PINNED="$(grep -oP 'DEFECTDOJO_VERSION="\K[^"]+' config/defectdojo.env)"
+          DEFECTDOJO_LATEST="$(gh api repos/DefectDojo/django-DefectDojo/releases --jq '[.[] | select(.tag_name != "nightly-dev" and (.tag_name | test("^[0-9]")))][0].tag_name')"
+          echo "| DefectDojo | ${DEFECTDOJO_PINNED} | ${DEFECTDOJO_LATEST} |" >> "$GITHUB_STEP_SUMMARY"
+
+          AUTHENTIK_PINNED="$(grep -oP 'AUTHENTIK_VERSION="\K[^"]+' config/idp.env)"
+          AUTHENTIK_LATEST_RAW="$(gh api repos/goauthentik/authentik/releases --jq '[.[] | select(.tag_name | startswith("version/"))][0].tag_name')"
+          AUTHENTIK_LATEST="${AUTHENTIK_LATEST_RAW#version/}"
+          echo "| Authentik | ${AUTHENTIK_PINNED} | ${AUTHENTIK_LATEST} |" >> "$GITHUB_STEP_SUMMARY"
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Vault is deliberately not checked here -- its deploy is triggered through this same workflow's manual job regardless of version (see the workflow's own header comment), not gated on detecting a bump." >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "A version differing from pinned above is informational only -- nothing is deployed automatically. Trigger the \"deploy\" job manually (workflow_dispatch) with the desired service + target_version to actually upgrade." >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, cicd-trusted]
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update pinned version if it changed
+        id: version_bump
+        run: |
+          set -euo pipefail
+          SERVICE="${{ inputs.service }}"
+          TARGET="${{ inputs.target_version }}"
+          CHANGED=false
+
+          case "$SERVICE" in
+            vault)
+              CURRENT="$(grep -oP 'VAULT_VERSION="\K[^"]+' config/vault.env)"
+              if [ "$CURRENT" != "$TARGET" ]; then
+                sed -i "s|VAULT_VERSION=\"${CURRENT}\"|VAULT_VERSION=\"${TARGET}\"|" config/vault.env
+                CHANGED=true
+              fi
+              ;;
+            harbor)
+              CURRENT="$(grep -oP 'HARBOR_VERSION="\K[^"]+' scripts/services/registry/10-install.sh)"
+              if [ "$CURRENT" != "$TARGET" ]; then
+                sed -i "s|HARBOR_VERSION=\"${CURRENT}\"|HARBOR_VERSION=\"${TARGET}\"|" scripts/services/registry/10-install.sh
+                # config/vendor_images.env's own harbor:* entries pin the
+                # same version in each upstream-ref -- kept in sync here
+                # too, matching that file's own documented convention
+                # ("keep tags in sync by hand when either version
+                # changes... there's already exactly one place to look").
+                sed -i "s|goharbor/\([a-z-]*\):${CURRENT}|goharbor/\1:${TARGET}|g" config/vendor_images.env
+                CHANGED=true
+              fi
+              ;;
+            defectdojo)
+              CURRENT="$(grep -oP 'DEFECTDOJO_VERSION="\K[^"]+' config/defectdojo.env)"
+              if [ "$CURRENT" != "$TARGET" ]; then
+                COMMIT="$(curl -sf -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+                  "https://api.github.com/repos/DefectDojo/django-DefectDojo/git/refs/tags/${TARGET}" \
+                  | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["sha"])')"
+                sed -i "s|DEFECTDOJO_VERSION=\"${CURRENT}\"|DEFECTDOJO_VERSION=\"${TARGET}\"|" config/defectdojo.env
+                sed -i "s|DEFECTDOJO_COMMIT=\"[^\"]*\"|DEFECTDOJO_COMMIT=\"${COMMIT}\"|" config/defectdojo.env
+                CHANGED=true
+              fi
+              ;;
+            idp)
+              CURRENT="$(grep -oP 'AUTHENTIK_VERSION="\K[^"]+' config/idp.env)"
+              if [ "$CURRENT" != "$TARGET" ]; then
+                sed -i "s|AUTHENTIK_VERSION=\"${CURRENT}\"|AUTHENTIK_VERSION=\"${TARGET}\"|" config/idp.env
+                sed -i "s|ghcr.io/goauthentik/server:${CURRENT}|ghcr.io/goauthentik/server:${TARGET}|g" config/vendor_images.env
+                CHANGED=true
+              fi
+              ;;
+          esac
+
+          echo "changed=${CHANGED}" >> "$GITHUB_OUTPUT"
+
+      - name: Commit and push the version bump
+        if: steps.version_bump.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Bump ${{ inputs.service }} to ${{ inputs.target_version }} (via version-check-and-upgrade.yml)"
+          git push origin main
+
+      - name: Trigger the actual deploy over SSH
+        env:
+          SSH_HOST: ${{ vars.SSH_HOST }}
+          SSH_USER: ${{ vars.SSH_USER }}
+        run: |
+          set -euo pipefail
+          ssh -i /home/gha/.ssh/id_ed25519 \
+              -o StrictHostKeyChecking=accept-new \
+              -o BatchMode=yes \
+              "${SSH_USER}@${SSH_HOST}" "deploy-service ${{ inputs.service }}"

@@ -38,6 +38,26 @@ CMD="${SSH_ORIGINAL_COMMAND:-}"
 # own shell.
 ALLOWED_SERVICES="harbor defectdojo"
 
+# deploy-service is a genuinely different, larger grant than
+# import-vendor above: that one only ever runs the already-vetted
+# quarantine->scan->promote pipeline against one named image.
+# deploy-service re-runs a whole service's own 10-install.sh under sudo —
+# real root-level changes (container creation, network ACLs, Vault
+# policies), not just an image pull. Deliberately scoped to exactly these
+# 4 named services and nothing else, and note the standing risk this
+# accepts: the underlying host account this key authenticates as already
+# has unrestricted passwordless sudo (confirmed live, `sudo -l` shows
+# `NOPASSWD: ALL`), so this forced-command grammar — not a narrower
+# sudoers entry — is the *only* thing limiting what this key can actually
+# do on the host. A misconfiguration of this dispatcher, not just a
+# compromise of the key itself, would mean full root.
+declare -A DEPLOYABLE_SERVICES=(
+    [vault]="../vault"
+    [harbor]="../registry"
+    [defectdojo]="../defectdojo"
+    [idp]="../idp"
+)
+
 case "$CMD" in
     "import-vendor "*)
         service="${CMD#import-vendor }"
@@ -50,6 +70,15 @@ case "$CMD" in
             exit 1
         fi
         exec ./import-and-promote-vendor-images.sh "$service"
+        ;;
+    "deploy-service "*)
+        service="${CMD#deploy-service }"
+        service_dir="${DEPLOYABLE_SERVICES[$service]:-}"
+        if [ -z "$service_dir" ]; then
+            echo "runner-dispatch: unknown deployable service: '$service'" >&2
+            exit 1
+        fi
+        exec sudo bash -c "cd '$(pwd)/${service_dir}' && ./10-install.sh"
         ;;
     *)
         echo "runner-dispatch: command not allowed: '$CMD'" >&2

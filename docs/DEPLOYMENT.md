@@ -2118,19 +2118,65 @@ specifically so it can never land in that stream and corrupt the
 comparison — confirmed live by isolating stdout with `2>/dev/null` and
 checking it was genuinely empty before trusting this.
 
-**Deliberately scoped narrower than it could be**: this only gives
-git-backed change control to the specific already-allowlisted actions
-each dispatcher can run (import one vendor image; run one pipeline
-stage) — it does not make infrastructure deployment itself
-(`scripts/services/*/10-install.sh`) something CI triggers automatically.
-That was a deliberate choice, not an oversight: those scripts create
-containers, rewrite network ACLs, and write Vault policies — root-level
-changes to the exact systems (identity, network boundaries, secrets)
-this whole build has been careful about, and unattended execution of
-that on every push (or even via a manual GitHub UI button) would mean a
-bad merge or a compromised action dependency could make those changes
-with no human reading the diff first. Actual infra deploys stay a
-human-triggered SSH action for now.
+**Originally scoped narrower than this** — this section used to end here
+saying infra deployment itself stayed a human-triggered SSH action, full
+stop, since `10-install.sh` scripts do root-level things (create
+containers, rewrite ACLs, write Vault policies) that a bad merge or
+compromised action dependency shouldn't be able to trigger unattended.
+That call was revisited: see "Note on secure-infra's CI/CD (version-check
+and deploy)" below for what actually changed and why — the short version
+is a **third**, more powerful forced-command verb was added
+(`deploy-service <name>`, re-running a whole service's own
+`10-install.sh` under `sudo`), deliberately scoped to exactly 4 named
+services and gated behind an explicit human-supplied `workflow_dispatch`
+input, not an automatic trigger.
+
+## Note on secure-infra's CI/CD (version-check and deploy)
+
+New workflow: `.github/workflows/version-check-and-upgrade.yml`, in
+`secure-infra` itself (not `secure-pipeline` — this concerns
+secure-infra's own pinned dependencies). Two genuinely separate jobs:
+
+- **`check`** (scheduled, weekly, runs on a plain GitHub-hosted runner —
+  it only ever polls public release APIs, never touches the LAN): reports
+  each of Harbor/DefectDojo/Authentik's real upstream latest release
+  against what's currently pinned, in the run's own summary. Purely
+  informational — nothing gets deployed from this job. Vault is
+  deliberately not checked here; its own deploy goes through the same
+  manual job below regardless of whether its version actually changed.
+- **`deploy`** (`workflow_dispatch`, needs the self-hosted runner to
+  reach the NUC over SSH): a human explicitly supplies both `service`
+  (vault/harbor/defectdojo/idp) and the exact `target_version` — that
+  input *is* the review gate, there's no automatic path from "check found
+  something" to "deploy ran it". If the version actually changed, the
+  job updates the relevant config file(s) (fetching DefectDojo's matching
+  commit SHA the same way this whole round's version table was built),
+  commits, and pushes directly to `main`, then SSHes to the runner's own
+  dispatcher to trigger the real deploy.
+
+**The new forced-command verb this needed**: `runner-dispatch.sh` already
+had `import-vendor <service>` (pull/scan/promote one already-vetted
+image — a narrow, self-contained action). `deploy-service <name>` is a
+materially bigger grant — it re-runs a whole service's own
+`10-install.sh` under `sudo`, real root-level changes (container
+creation, network ACLs, Vault policies), not just an image pull.
+Deliberately scoped to exactly 4 named services
+(`vault`/`harbor`/`defectdojo`/`idp`) via a lookup table, nothing else
+reachable, and only ever triggered by an explicit human
+`workflow_dispatch` input — never automatically.
+
+**A residual risk worth naming plainly, found while building this, not
+assumed away**: the host account this SSH key authenticates as (`super`)
+already has completely unrestricted passwordless sudo (`sudo -l` shows
+`NOPASSWD: ALL`) — a pre-existing condition of this deployment, not
+something introduced here. That means the forced-command grammar in
+`runner-dispatch.sh` is the *only* thing limiting what this key can
+actually do on the host; there's no second layer (a scoped sudoers entry,
+for instance) behind it. A misconfiguration of the dispatcher script
+itself — not just a compromise of the SSH key — would mean full root on
+the NUC. Restructuring the host's own sudo policy was judged out of
+scope for this round, but it's the honest tradeoff being accepted, not
+something to lose track of.
 
 ## What's next
 
