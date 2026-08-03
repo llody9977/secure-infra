@@ -26,6 +26,14 @@ DEFECTDOJO_CONTAINER="defectdojo"
 DEFECTDOJO_ZONE="$(host_entry_for "$DEFECTDOJO_CONTAINER" | cut -d: -f1)"
 DEFECTDOJO_ADDRESS="$(resolve_host_ip "$DEFECTDOJO_CONTAINER")"
 DEFECTDOJO_FQDN="defectdojo.${DOMAIN}"
+# The name actually typed into a browser — "aspm", not the vendor/product
+# name, same reasoning that made "registry" the LAN-facing name for
+# Harbor and "idp" for Authentik. A second DNS A record for the exact
+# same IP (config/dns/hosts.env), not a container rename: DEFECTDOJO_FQDN
+# above stays "defectdojo.${DOMAIN}" for this script's own internal
+# self-checks, since renaming the container itself would be a much
+# bigger, riskier change than what was actually being asked for.
+DEFECTDOJO_EXTERNAL_FQDN="aspm.${DOMAIN}"
 REGISTRY_FQDN="registry.${DOMAIN}"
 REPO_URL="https://github.com/DefectDojo/django-DefectDojo.git"
 
@@ -109,7 +117,7 @@ DD_ADMIN_PASSWORD="$(incus exec "$DEFECTDOJO_CONTAINER" -- bash -c "openssl rand
 
 ENV_FILE="$(mktemp)"
 cat > "$ENV_FILE" <<EOF
-DD_ALLOWED_HOSTS=${DEFECTDOJO_FQDN},${DEFECTDOJO_ADDRESS},localhost
+DD_ALLOWED_HOSTS=${DEFECTDOJO_FQDN},${DEFECTDOJO_EXTERNAL_FQDN},${DEFECTDOJO_ADDRESS},localhost
 DD_SECRET_KEY=${DD_SECRET_KEY}
 DD_CREDENTIAL_AES_256_KEY=${DD_CREDENTIAL_AES_256_KEY}
 DD_DATABASE_PASSWORD=${DD_DATABASE_PASSWORD}
@@ -278,4 +286,4 @@ else
     done
 fi
 
-log "done. UI: https://${DEFECTDOJO_FQDN}:8443 — admin password in /root/defectdojo-admin-password inside '$DEFECTDOJO_CONTAINER' (600, root-only, never committed)"
+log "done. UI: https://${DEFECTDOJO_EXTERNAL_FQDN} (via ingress, LAN-reachable) — admin password in /root/defectdojo-admin-password inside '$DEFECTDOJO_CONTAINER' (600, root-only, never committed)"

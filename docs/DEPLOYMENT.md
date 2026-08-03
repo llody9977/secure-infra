@@ -228,12 +228,12 @@ incus delete iso-test --force
 
 # Ingress — from a machine on the LAN (not the NUC itself):
 curl -sk --resolve registry.<domain>:443:<nuc-lan-ip> https://registry.<domain>/api/v2.0/systeminfo    # expect: 200, Harbor
-curl -sk --resolve defectdojo.<domain>:443:<nuc-lan-ip> https://defectdojo.<domain>/login | grep -o DefectDojo  # expect: 200, DefectDojo
+curl -sk --resolve aspm.<domain>:443:<nuc-lan-ip> https://aspm.<domain>/login | grep -o DefectDojo  # expect: 200, DefectDojo (browser-facing name is "aspm", not the product name — see "Note on the aspm/DefectDojo external hostname")
 # both share the same LAN IP and port 443 — nginx's ssl_preread routes by
 # SNI hostname, so which backend answers depends on the requested name, not
 # a different port per service.
 dig @<nuc-lan-ip> registry.<domain> +short         # expect: the NUC's LAN IP, not registry's internal IP
-dig @<nuc-lan-ip> defectdojo.<domain> +short       # expect: the NUC's LAN IP, not defectdojo's internal IP
+dig @<nuc-lan-ip> aspm.<domain> +short             # expect: the NUC's LAN IP, not defectdojo's internal IP
 dig @<nuc-lan-ip> ca.<domain> +short               # expect: ca's real internal IP (not LAN-exposed)
 dig @<nuc-lan-ip> www.ubuntu.com +short            # expect: external IPs (forwarding works)
 ```
@@ -465,6 +465,53 @@ hostname on the same shared port 443, via `ssl_preread` — see the
 a new ACL rule, since `mgmt-acl` already allowed every zone to reach
 DefectDojo's port. Never a change to how `ingress` itself is reached from
 the LAN.
+
+## Note on the aspm/DefectDojo external hostname
+
+DefectDojo is browsed at `https://aspm.${DOMAIN}`, not
+`https://defectdojo.${DOMAIN}` — the externally-facing name is chosen for
+function ("aspm", roughly matching the category of what it does here:
+aggregating scan findings, tracking risk/promotion decisions across the
+fleet), not the vendor/product name, the same reasoning that already made
+"registry" the LAN-facing name for Harbor and "idp" the name for
+Authentik rather than "harbor"/"authentik". This is a DNS alias, not a
+container rename: `config/dns/hosts.env` has a second `aspm:mgmt:20` entry
+sharing the exact same octet (so the exact same IP) as the existing
+`defectdojo:mgmt:20` entry — the Incus container itself, every script's
+own `DEFECTDOJO_CONTAINER` variable, `config/scanning.env`'s
+`SCAN_TARGETS`, and everything else that refers to it internally all stay
+"defectdojo" unchanged. Renaming the actual running container would have
+meant stopping it and touching a much wider set of files for something
+that was really just about the URL a browser sees.
+
+Two things had to change together for this to actually work, not just the
+DNS alias alone:
+
+- `config/dns/lan-exposed.env`: `aspm` replaces `defectdojo` in
+  `LAN_EXPOSED` — a LAN client resolving `defectdojo.${DOMAIN}` now gets
+  the container's true (LAN-unreachable) internal IP instead of ingress's
+  address, same as any other hostname not in that list. The old name is
+  deliberately retired from browser use, not kept as a working alias
+  alongside the new one.
+- **Django's `ALLOWED_HOSTS` check would otherwise 400 the new hostname
+  outright**, independent of whether DNS or ingress routing is correct —
+  confirmed this is a real, separate failure mode by testing directly
+  against the container with a Host header ALLOWED_HOSTS didn't
+  recognize and getting exactly the same `400` a browser would see.
+  `defectdojo/10-install.sh`'s `DD_ALLOWED_HOSTS` now lists both
+  `DEFECTDOJO_FQDN` (`defectdojo.${DOMAIN}`, kept for this script's own
+  internal self-check calls) and the new `DEFECTDOJO_EXTERNAL_FQDN`
+  (`aspm.${DOMAIN}`).
+
+Also fixed in the same pass, unrelated to the rename but found while
+touching this area: `defectdojo/10-install.sh`'s own "done" log line
+advertised the UI at `:8443` — DefectDojo's internal container listen
+port, never actually reachable from the LAN once SNI-passthrough ingress
+consolidated every exposed service onto a single port 443 (confirmed:
+only `ingress`'s own port 443 has ever been LAN-reachable; `lan-defectdojo`,
+the old per-service host-port proxy device, was removed when that
+consolidation happened). A LAN browser was never supposed to type that
+port at all — the log line just never got updated to say so.
 
 ## Note on DefectDojo's docker-compose.yml gaps
 
