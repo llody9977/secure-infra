@@ -28,8 +28,14 @@ VAULT_URL="https://${VAULT_ADDRESS}:8200"
 # scoped identity here instead of Harbor's full admin account, which this
 # script previously used just to delete one rejected artifact. Same
 # registry-promote-read Vault policy/AppRole as promote-image.sh.
-ROLE_ID="$(cat "${HOME}/.vault-registry-promote-role-id")"
-SECRET_ID="$(cat "${HOME}/.vault-registry-promote-secret-id")"
+#
+# Resolved via getent, not plain $HOME — see promote-image.sh's identical
+# comment: this runs both directly as the deploying user and transitively
+# under `sudo`, which resets HOME to /root.
+DEPLOY_USER="${SUDO_USER:-$USER}"
+DEPLOY_HOME="$(getent passwd "$DEPLOY_USER" | cut -d: -f6)"
+ROLE_ID="$(cat "${DEPLOY_HOME}/.vault-registry-promote-role-id")"
+SECRET_ID="$(cat "${DEPLOY_HOME}/.vault-registry-promote-secret-id")"
 VAULT_TOKEN="$(curl -sk -X POST "${VAULT_URL}/v1/auth/approle/login" \
     -d "{\"role_id\":\"${ROLE_ID}\",\"secret_id\":\"${SECRET_ID}\"}" \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["auth"]["client_token"])')"

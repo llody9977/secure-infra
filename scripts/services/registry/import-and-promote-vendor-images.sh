@@ -17,13 +17,34 @@ set -uo pipefail
 exec </dev/null
 cd "$(dirname "${BASH_SOURCE[0]}")"
 source ../lib.sh
+source ../../../config/common.env
 source ../../../config/vendor_images.env
 
 SERVICE="${1:?usage: import-and-promote-vendor-images.sh <service>}"
 
+REGISTRY_CONTAINER="registry"
+REGISTRY_FQDN="registry.${DOMAIN}"
+HARBOR_ADMIN_PASSWORD="$(incus exec "$REGISTRY_CONTAINER" -- cat /root/harbor-admin-password)"
+
+# trusted's tags are immutable — re-promoting an image already there would
+# fail outright, not just be redundant. Skipping ahead of time (rather
+# than letting promote-image.sh's own artifact-copy call fail) is what
+# makes this script safe to run again on every registry/10-install.sh run
+# without re-doing work or erroring on an upgrade that hasn't actually
+# changed a given image's version.
+already_promoted() {
+    local image_name="$1" tag="$2"
+    local code
+    code="$(incus exec "$REGISTRY_CONTAINER" -- curl -sk -o /dev/null -w '%{http_code}' \
+        -u "admin:${HARBOR_ADMIN_PASSWORD}" \
+        "https://${REGISTRY_FQDN}/api/v2.0/projects/trusted/repositories/${image_name}/artifacts/${tag}")"
+    [ "$code" = "200" ]
+}
+
 promoted=0
 rejected=0
 errored=0
+skipped=0
 
 for entry in $VENDOR_IMAGES; do
     entry_service="${entry%%:*}"
@@ -36,6 +57,12 @@ for entry in $VENDOR_IMAGES; do
     target_ref="${image_name}:${tag}"
 
     log "=== ${image_name} (${upstream_ref}) ==="
+
+    if already_promoted "$image_name" "$tag"; then
+        log "${target_ref} already in trusted, skipping"
+        skipped=$((skipped + 1))
+        continue
+    fi
 
     if ! ./import-vendor-image.sh "$upstream_ref" "$target_ref"; then
         echo "import failed for ${upstream_ref}" >&2
@@ -70,7 +97,7 @@ for entry in $VENDOR_IMAGES; do
     esac
 done
 
-log "done. ${SERVICE}: ${promoted} promoted, ${rejected} rejected, ${errored} errored"
+log "done. ${SERVICE}: ${promoted} promoted, ${rejected} rejected, ${errored} errored, ${skipped} already promoted"
 if [ "$rejected" -gt 0 ] || [ "$errored" -gt 0 ]; then
     exit 1
 fi

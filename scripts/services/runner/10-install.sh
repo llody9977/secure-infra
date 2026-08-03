@@ -263,6 +263,44 @@ incus file push "$CYCLE_SCRIPT" "$RUNNER_CONTAINER/home/gha/runner-cycle.sh"
 rm -f "$CYCLE_SCRIPT"
 incus exec "$RUNNER_CONTAINER" -- bash -c 'chown gha:gha /home/gha/runner-cycle.sh && chmod 700 /home/gha/runner-cycle.sh'
 
+log "provisioning the runner's SSH key for reaching this host (runs vendor-images imports only, nothing else)"
+if incus exec "$RUNNER_CONTAINER" -- test -f /home/gha/.ssh/id_ed25519; then
+    log "runner SSH key already exists, skipping generation"
+else
+    incus exec "$RUNNER_CONTAINER" -- bash -c '
+        mkdir -p /home/gha/.ssh
+        ssh-keygen -t ed25519 -N "" -f /home/gha/.ssh/id_ed25519 -C "gha@runner" -q
+        chown -R gha:gha /home/gha/.ssh
+        chmod 700 /home/gha/.ssh
+        chmod 600 /home/gha/.ssh/id_ed25519
+    '
+fi
+
+RUNNER_SSH_PUBKEY="$(incus exec "$RUNNER_CONTAINER" -- cat /home/gha/.ssh/id_ed25519.pub)"
+DEPLOY_USER="${SUDO_USER:-$USER}"
+DEPLOY_HOME="$(getent passwd "$DEPLOY_USER" | cut -d: -f6)"
+DISPATCH_PATH="${DEPLOY_HOME}/secure-infra/scripts/services/registry/runner-dispatch.sh"
+FORCED_COMMAND="command=\"${DISPATCH_PATH}\",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty"
+AUTHORIZED_KEYS="${DEPLOY_HOME}/.ssh/authorized_keys"
+
+# Unconditional remove-then-add, same idempotent pattern n8n's own
+# authorized_keys entry uses (scripts/services/n8n/10-install.sh) — a
+# redeploy always picks up a changed dispatcher path or grammar instead
+# of leaving a stale forced-command in place.
+log "ensuring the runner's public key is in ${AUTHORIZED_KEYS} (forced-command: runner-dispatch.sh only)"
+# The tmp-file redirect has to happen INSIDE the sudo'd shell, not this
+# (root, since the whole script runs under `sudo`) one — a redirect set
+# up by the parent shell creates the file as root regardless of which
+# user the piped command runs as, and `mv` preserves that root
+# ownership onto the final file, silently breaking every future write by
+# the deploy user (confirmed live: this exact bug, copied from this same
+# pattern, left n8n's authorized_keys entry owned by root the first time
+# this ran against an already-existing file).
+if [ -f "$AUTHORIZED_KEYS" ]; then
+    sudo -u "$DEPLOY_USER" bash -c "grep -vF 'gha@runner' '$AUTHORIZED_KEYS' > '${AUTHORIZED_KEYS}.tmp' || true; mv '${AUTHORIZED_KEYS}.tmp' '$AUTHORIZED_KEYS'"
+fi
+echo "${FORCED_COMMAND} ${RUNNER_SSH_PUBKEY}" | sudo -u "$DEPLOY_USER" tee -a "$AUTHORIZED_KEYS" >/dev/null
+
 log "installing the systemd service"
 SERVICE_FILE="$(mktemp)"
 cat > "$SERVICE_FILE" <<'EOF'

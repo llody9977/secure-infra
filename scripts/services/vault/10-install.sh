@@ -91,9 +91,19 @@ listener "tcp" {
   address       = "0.0.0.0:8200"
   tls_cert_file = "/etc/vault.d/tls/vault.crt"
   tls_key_file  = "/etc/vault.d/tls/vault.key"
+  tls_min_version = "tls12"
 }
 
 api_addr     = "https://${VAULT_ADDRESS}:8200"
+# Vault always binds its internal Raft/cluster port at (listener port + 1)
+# regardless of what this string says — confirmed live via ss -tlnp
+# showing vault itself on 8201 even after this was briefly (mis-)set to
+# :8202 by an unrelated sed edit. :8201 here is the correct, honest value
+# matching the real bind; it's just the advertised address other Raft
+# peers would use to reach this node, irrelevant with none configured in
+# this single-node deployment. The SSO-redirect nginx sidecar
+# (vault-sso-redirect section below) deliberately uses :8202 — a genuinely
+# free port, chosen only after discovering this exact collision.
 cluster_addr = "https://${VAULT_ADDRESS}:8201"
 ui           = true
 
@@ -256,9 +266,22 @@ else
         crl_distribution_points="${VAULT_URL}/v1/pki/crl" >/dev/null
 fi
 
+# allow_ip_sans is not incidental: every script in this repo that talks
+# to Vault from the HOST itself (not from inside a container) does so
+# via VAULT_ADDRESS (resolve_host_ip vault — a raw IP), not the hostname
+# — the host has no DNS resolution for *.${DOMAIN} at all (confirmed
+# live: `getent hosts vault.${DOMAIN}` fails on the NUC itself, only
+# containers resolve it via dns01). Without an IP SAN, curl correctly
+# refuses to verify a connection to that IP even with the CA trusted —
+# confirmed live: "SSL: no alternative certificate subject name matches
+# target ipv4 address" the first time host-side calls dropped -k.
+# Vault's own address is static in this deployment (fixed octet in
+# config/dns/hosts.env), so this is a safe, permanent addition, not a
+# workaround for something that changes.
 log "ensuring vault-listener PKI role exists"
 vroot vault write pki/roles/vault-listener \
     allowed_domains="${VAULT_FQDN}" allow_subdomains=false allow_bare_domains=true \
+    allow_ip_sans=true \
     max_ttl="${VAULT_PKI_LEAF_TTL}" ttl="${VAULT_PKI_LEAF_TTL}" >/dev/null
 
 # Vault's own listener cert is the one case that can't use the AppRole +
@@ -281,7 +304,7 @@ if echo "$CURRENT_ISSUER" | grep -q "Internal CA"; then
     log "vault's own listener cert is already PKI-issued, skipping initial issuance (renewal timer handles the rest)"
 else
     log "issuing Vault's own listener cert from its PKI (replacing the bootstrap self-signed one)"
-    CERT_JSON="$(vroot vault write -format=json pki/issue/vault-listener common_name="${VAULT_FQDN}" ttl="${VAULT_PKI_LEAF_TTL}")"
+    CERT_JSON="$(vroot vault write -format=json pki/issue/vault-listener common_name="${VAULT_FQDN}" ip_sans="${VAULT_ADDRESS}" ttl="${VAULT_PKI_LEAF_TTL}")"
     TMP_CRT="$(mktemp)"
     TMP_KEY="$(mktemp)"
     echo "$CERT_JSON" | python3 -c 'import json,sys
@@ -322,7 +345,7 @@ fi
 echo "vault-cert-renew: cert expiring within ${VAULT_PKI_RENEW_BEFORE_DAYS} days, renewing"
 export VAULT_TOKEN="\$(python3 -c "import json; print(json.load(open('/root/vault-init-credentials.json'))['root_token'])")"
 
-CERT_JSON="\$(vault write -format=json pki/issue/vault-listener common_name="${VAULT_FQDN}" ttl="${VAULT_PKI_LEAF_TTL}")"
+CERT_JSON="\$(vault write -format=json pki/issue/vault-listener common_name="${VAULT_FQDN}" ip_sans="${VAULT_ADDRESS}" ttl="${VAULT_PKI_LEAF_TTL}")"
 echo "\$CERT_JSON" | python3 -c 'import json,sys
 d = json.load(sys.stdin)["data"]
 print(d["certificate"])
@@ -380,6 +403,245 @@ incus file push "$RENEW_TIMER" "$VAULT_CONTAINER/etc/systemd/system/vault-cert-r
 rm -f "$RENEW_TIMER"
 incus exec "$VAULT_CONTAINER" -- systemctl daemon-reload
 incus exec "$VAULT_CONTAINER" -- systemctl enable --now vault-cert-renew.timer
+
+# --- SSO: wire Vault's own oidc auth method against Authentik, if
+# idp/20-provision-oidc.sh has already run (additive, skipped harmlessly
+# if not). Root-token/AppRole logins keep working unchanged — this is a
+# second, independent auth method, not a replacement.
+if vroot vault kv get -format=json secret/idp/vault-oidc >/dev/null 2>&1; then
+    OIDC_CLIENT_ID="$(vroot vault kv get -format=json secret/idp/vault-oidc | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["client_id"])')"
+    OIDC_CLIENT_SECRET="$(vroot vault kv get -format=json secret/idp/vault-oidc | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["client_secret"])')"
+
+    CURRENT_OIDC_CLIENT_ID="$(vroot vault read -format=json auth/oidc/config 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"].get("oidc_client_id",""))' 2>/dev/null || true)"
+    if [ "$CURRENT_OIDC_CLIENT_ID" = "$OIDC_CLIENT_ID" ]; then
+        log "vault's oidc auth is already wired to this client_id, skipping"
+    else
+        log "wiring vault's oidc auth against authentik (idp.${DOMAIN})"
+        if vroot vault auth list -format=json | python3 -c "import json,sys; sys.exit(0 if 'oidc/' in json.load(sys.stdin) else 1)"; then
+            log "oidc auth method already enabled, skipping enable"
+        else
+            vroot vault auth enable oidc
+        fi
+
+        # Vault's oidc backend has no insecure-skip-verify knob, so its
+        # discovery CA has to be told explicitly to trust idp's cert —
+        # idp's own cert is Vault-PKI-issued (see idp/10-install.sh), but
+        # Vault doesn't automatically trust its OWN CA for outbound calls
+        # like this one, so the cert is still passed explicitly here.
+        IDP_CERT_PEM="$(incus exec idp -- bash -c 'echo | openssl s_client -connect localhost:9443 -servername '"idp.${DOMAIN}"' 2>/dev/null | openssl x509')"
+
+        # NOT ':9443' on either URL below — confirmed live this breaks
+        # the actual login flow: Authentik echoes back whatever host:port
+        # THIS discovery request used into every URL it returns (issuer,
+        # authorization_endpoint), and that's what the BROWSER gets
+        # redirected to. Port 9443 was never exposed to the LAN (only
+        # ingress's 443 is), so a browser sent a :9443 redirect can't
+        # complete it — idp/10-install.sh gives idp its own port-443
+        # listener specifically so the port-less form here reaches it
+        # correctly from inside the zone too, matching what the browser
+        # will use. Same reasoning for allowed_redirect_uris's own vault
+        # URL below — that's the callback the BROWSER itself hits after
+        # Authentik redirects back, and it goes through ingress's SNI
+        # passthrough on 443 like every other service in this repo, not
+        # Vault's internal 8200.
+        vroot vault write auth/oidc/config \
+            oidc_discovery_url="https://idp.${DOMAIN}/application/o/vault/" \
+            oidc_discovery_ca_pem="$IDP_CERT_PEM" \
+            oidc_client_id="$OIDC_CLIENT_ID" \
+            oidc_client_secret="$OIDC_CLIENT_SECRET" \
+            default_role="default"
+
+        # oidc_scopes is not optional despite Authentik's discovery doc
+        # advertising 'email'/'profile' as supported scopes regardless —
+        # confirmed live: without requesting them explicitly here, the ID
+        # token Authentik issues only carries the 'openid' scope's
+        # claims, and Vault rejected the very first real login with
+        # "claim 'email' not found in token" even though user_claim was
+        # correctly set to 'email' all along.
+        #
+        # policies="sso-admin", not "default": the bare default policy is
+        # self-management only (token lookup-self/renew-self/cubbyhole) —
+        # confirmed live that logging in via SSO with it showed no
+        # secrets, mounts, or anything else ("vault information is not
+        # available"). NOT "root" either — that bypasses every ACL check
+        # in Vault, a materially bigger blast radius than Harbor's own
+        # SSO sysadmin grant (compromising this one login would mean
+        # full Vault root, not just one app's projects) for no real
+        # benefit over a broad-but-scoped policy that still covers
+        # everything actually used day to day.
+        SSO_ADMIN_POLICY_FILE="$(mktemp)"
+        cat > "$SSO_ADMIN_POLICY_FILE" <<'HCLEOF'
+path "secret/*" {
+  capabilities = ["create", "read", "update", "delete", "list"]
+}
+path "pki/*" {
+  capabilities = ["create", "read", "update", "delete", "list"]
+}
+path "auth/*" {
+  capabilities = ["create", "read", "update", "delete", "list", "sudo"]
+}
+path "sys/mounts" {
+  capabilities = ["read", "list"]
+}
+path "sys/mounts/*" {
+  capabilities = ["read", "list"]
+}
+path "sys/policies/*" {
+  capabilities = ["create", "read", "update", "delete", "list"]
+}
+path "sys/health" {
+  capabilities = ["read"]
+}
+path "identity/*" {
+  capabilities = ["create", "read", "update", "delete", "list"]
+}
+HCLEOF
+        incus file push "$SSO_ADMIN_POLICY_FILE" "$VAULT_CONTAINER/tmp/sso-admin-policy.hcl"
+        rm -f "$SSO_ADMIN_POLICY_FILE"
+        vroot vault policy write sso-admin /tmp/sso-admin-policy.hcl
+        incus exec "$VAULT_CONTAINER" -- rm -f /tmp/sso-admin-policy.hcl
+
+        # 1h (Vault's own suggested example value in its docs) turned out
+        # to be a real annoyance in practice, not just a number picked in
+        # the abstract: confirmed live, the user hit "your auth token
+        # expired... you will need to re-authenticate" well within a
+        # single normal session of poking around the UI. token_max_ttl is
+        # left at 0 (mount default, ~32 days) so this is just the
+        # per-login session length, not a hard ceiling — 12h comfortably
+        # covers a full working day for a single-admin homelab without
+        # being an effectively-unlimited token.
+        vroot vault write auth/oidc/role/default \
+            user_claim="email" \
+            oidc_scopes="email,profile" \
+            allowed_redirect_uris="https://${VAULT_FQDN}/ui/vault/auth/oidc/oidc/callback,http://localhost:8250/oidc/callback" \
+            bound_audiences="$OIDC_CLIENT_ID" \
+            policies="sso-admin" \
+            token_no_default_policy=true \
+            ttl="12h"
+
+        log "vault's oidc auth is now wired to authentik — root token / AppRole logins still work unchanged"
+    fi
+
+    # Auto-redirect straight to Authentik when loading Vault's UI,
+    # skipping Vault's own "choose your login method" screen entirely —
+    # same intent as Harbor's equivalent redirect (registry/10-
+    # install.sh), but a genuinely different mechanism: Vault's web UI
+    # does not use a cookie for its session at all — it keeps the auth
+    # token in the browser's own localStorage and sends it as a header
+    # on API calls, so there's nothing server-visible to check on the
+    # very first page load. Given that, this redirects UNCONDITIONALLY
+    # on every visit to "/" rather than trying to detect "already logged
+    # in" — in practice this is invisible whenever Authentik's own
+    # (cookie-based, server-visible) session is still warm, since it
+    # completes the whole round trip silently without prompting for
+    # credentials again (confirmed live for Harbor's equivalent flow).
+    # On any failure (Vault's own auth_url call failing, network hiccup)
+    # it falls back to Vault's normal UI.
+    #
+    # Needs an actual nginx in front of Vault, unlike Harbor: the
+    # redirect has to call Vault's own auth_url API and read the
+    # *dynamic* PKCE/state response before it knows where to send the
+    # browser, which a bare static redirect can't do. Deliberately does
+    # NOT touch Vault's own existing listener at all — nginx listens on
+    # a brand new port (8202) and proxies everything except this one
+    # redirect page straight through to Vault's real, completely
+    # unchanged port 8200, so every existing AppRole login, PKI
+    # issuance, and host-side script in this repo that talks to
+    # vault:8200 directly keeps working with zero risk. Only ingress's
+    # own SNI mapping for the browser-facing hostname needs to change
+    # (see ingress/10-install.sh) — nothing else.
+    if incus exec "$VAULT_CONTAINER" -- dpkg -s nginx-core >/dev/null 2>&1; then
+        log "vault's sso-redirect nginx sidecar already installed, skipping"
+    else
+        log "installing vault's sso-redirect nginx sidecar"
+        incus exec "$VAULT_CONTAINER" -- bash -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y nginx-core'
+    fi
+
+    VAULT_SSO_REDIRECT_HTML="$(mktemp)"
+    cat > "$VAULT_SSO_REDIRECT_HTML" <<'HTMLEOF'
+<!DOCTYPE html>
+<html>
+<head><title>Redirecting to sign-in...</title></head>
+<body>
+<script>
+fetch('/v1/auth/oidc/oidc/auth_url', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({role: 'default', redirect_uri: window.location.origin + '/ui/vault/auth/oidc/oidc/callback'})
+})
+.then(function(r) { return r.json(); })
+.then(function(data) {
+    if (data && data.data && data.data.auth_url) {
+        window.location.href = data.data.auth_url;
+    } else {
+        window.location.href = '/ui/';
+    }
+})
+.catch(function() {
+    window.location.href = '/ui/';
+});
+</script>
+</body>
+</html>
+HTMLEOF
+    chmod 644 "$VAULT_SSO_REDIRECT_HTML"
+    incus exec "$VAULT_CONTAINER" -- mkdir -p /var/www/vault-sso-redirect
+    REMOTE_SSO_REDIRECT_HTML="$(incus exec "$VAULT_CONTAINER" -- cat /var/www/vault-sso-redirect/index.html 2>/dev/null || true)"
+    if [ "$REMOTE_SSO_REDIRECT_HTML" = "$(cat "$VAULT_SSO_REDIRECT_HTML")" ]; then
+        log "vault's sso-redirect page already in place, skipping"
+    else
+        incus file push "$VAULT_SSO_REDIRECT_HTML" "$VAULT_CONTAINER/var/www/vault-sso-redirect/index.html"
+        log "vault's sso-redirect page installed"
+    fi
+    rm -f "$VAULT_SSO_REDIRECT_HTML"
+
+    VAULT_SSO_NGINX_CONF="$(mktemp)"
+    cat > "$VAULT_SSO_NGINX_CONF" <<EOF
+server {
+    listen 8202 ssl;
+    server_name ${VAULT_FQDN};
+    ssl_certificate /etc/vault.d/tls/vault.crt;
+    ssl_certificate_key /etc/vault.d/tls/vault.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    location = / {
+        root /var/www/vault-sso-redirect;
+        try_files /index.html =404;
+    }
+
+    location / {
+        # Vault's cert has no SAN for 127.0.0.1, only ${VAULT_FQDN} and
+        # its real IP — loopback-only traffic within this same
+        # container, so skipping verification here carries no real
+        # MITM exposure (same reasoning as every other loopback call
+        # already in this repo).
+        proxy_ssl_verify off;
+        proxy_pass https://127.0.0.1:8200;
+        proxy_set_header Host \$http_host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_buffering off;
+        proxy_read_timeout 90;
+    }
+}
+EOF
+    chmod 644 "$VAULT_SSO_NGINX_CONF"
+    REMOTE_SSO_NGINX_CONF="$(incus exec "$VAULT_CONTAINER" -- cat /etc/nginx/conf.d/vault-sso-redirect.conf 2>/dev/null || true)"
+    if [ "$REMOTE_SSO_NGINX_CONF" = "$(cat "$VAULT_SSO_NGINX_CONF")" ]; then
+        log "vault's sso-redirect nginx config already in place, skipping reload"
+    else
+        incus file push "$VAULT_SSO_NGINX_CONF" "$VAULT_CONTAINER/etc/nginx/conf.d/vault-sso-redirect.conf"
+        incus exec "$VAULT_CONTAINER" -- rm -f /etc/nginx/sites-enabled/default
+        incus exec "$VAULT_CONTAINER" -- nginx -t
+        incus exec "$VAULT_CONTAINER" -- systemctl enable --now nginx
+        incus exec "$VAULT_CONTAINER" -- systemctl reload nginx
+        log "vault's sso-redirect sidecar is listening on 8202 — point ingress's vault mapping there (see ingress/10-install.sh)"
+    fi
+    rm -f "$VAULT_SSO_NGINX_CONF"
+else
+    log "no vault-oidc credential in vault yet (idp/20-provision-oidc.sh hasn't run) — skipping SSO wiring"
+fi
 
 log "done. Vault API: ${VAULT_URL}  UI: ${VAULT_URL}/ui"
 log "root token + unseal key(s) are in ${CREDS_FILE} inside '$VAULT_CONTAINER' (600, root-only)"

@@ -40,6 +40,7 @@ REGISTRY_ADDRESS="$(resolve_host_ip registry)"
 DEFECTDOJO_ADDRESS="$(resolve_host_ip defectdojo)"
 VAULT_ADDRESS="$(resolve_host_ip vault)"
 N8N_ADDRESS="$(resolve_host_ip n8n)"
+IDP_ADDRESS="$(resolve_host_ip idp)"
 HOST_LAN_IP="$(host_lan_ip)"
 
 if container_exists "$INGRESS_CONTAINER"; then
@@ -83,7 +84,7 @@ incus exec "$INGRESS_CONTAINER" -- bash -c '
     printf "nameserver %s\nnameserver 1.1.1.1\n" "'"${DNS_ADDRESS}"'" > /etc/resolv.conf
 '
 
-log "configuring nginx stream proxy: single LAN:443, routed by SNI -> registry (${REGISTRY_ADDRESS}:443) / defectdojo (${DEFECTDOJO_ADDRESS}:8443) / vault (${VAULT_ADDRESS}:8200) / n8n (${N8N_ADDRESS}:5678)"
+log "configuring nginx stream proxy: single LAN:443, routed by SNI -> registry (${REGISTRY_ADDRESS}:443) / defectdojo (${DEFECTDOJO_ADDRESS}:8443) / vault (${VAULT_ADDRESS}:8202) / n8n (${N8N_ADDRESS}:5678) / idp (${IDP_ADDRESS}:9443)"
 incus exec "$INGRESS_CONTAINER" -- bash -c "cat > /etc/nginx/nginx.conf" <<EOF
 user www-data;
 worker_processes auto;
@@ -108,6 +109,7 @@ stream {
         defectdojo.${DOMAIN}  defectdojo;
         vault.${DOMAIN}       vault;
         n8n.${DOMAIN}         n8n;
+        idp.${DOMAIN}         idp;
         default               registry;
     }
 
@@ -120,11 +122,22 @@ stream {
     }
 
     upstream vault {
-        server ${VAULT_ADDRESS}:8200;
+        # 8202, not Vault's own 8200 — routes browser traffic through the
+        # SSO-redirect nginx sidecar (vault/10-install.sh) instead of
+        # Vault's real listener directly. Every non-browser consumer
+        # (AppRole logins, PKI issuance, every host-side script in this
+        # repo) still talks to vault:8200 directly, intra-zone, bypassing
+        # ingress entirely as always — this only changes what a LAN
+        # browser gets routed to.
+        server ${VAULT_ADDRESS}:8202;
     }
 
     upstream n8n {
         server ${N8N_ADDRESS}:5678;
+    }
+
+    upstream idp {
+        server ${IDP_ADDRESS}:9443;
     }
 
     server {
@@ -203,4 +216,4 @@ if ! incus network acl show cicd-trusted-acl | grep -q "ingress zone -> registry
         description="ingress zone -> registry"
 fi
 
-log "done. https://registry.${DOMAIN}, https://defectdojo.${DOMAIN}, https://vault.${DOMAIN}, https://n8n.${DOMAIN} (all on 443, routed by SNI), and DNS for ${DOMAIN} all reachable from the LAN via this host's IP."
+log "done. https://registry.${DOMAIN}, https://defectdojo.${DOMAIN}, https://vault.${DOMAIN}, https://n8n.${DOMAIN}, https://idp.${DOMAIN} (all on 443, routed by SNI), and DNS for ${DOMAIN} all reachable from the LAN via this host's IP."

@@ -31,8 +31,18 @@ VAULT_URL="https://${VAULT_ADDRESS}:8200"
 # match every other Vault consumer's least-privilege pattern. See
 # registry/10-install.sh's "Least-privilege Vault access for promote-
 # image.sh/reject-image.sh" section for how this role/policy is provisioned.
-ROLE_ID="$(cat "${HOME}/.vault-registry-promote-role-id")"
-SECRET_ID="$(cat "${HOME}/.vault-registry-promote-secret-id")"
+#
+# Resolved via getent, not plain $HOME: this script is invoked both
+# directly as the deploying user (n8n-dispatch.sh) and transitively under
+# `sudo ./10-install.sh` (the vendor-images retrofit) — sudo resets HOME
+# to /root, which doesn't have these files (confirmed live: "No such file
+# or directory" reading /root/.vault-registry-promote-role-id when this
+# ran under sudo). registry/10-install.sh's own DEPLOY_USER/DEPLOY_HOME
+# resolution uses the same SUDO_USER fallback for the same reason.
+DEPLOY_USER="${SUDO_USER:-$USER}"
+DEPLOY_HOME="$(getent passwd "$DEPLOY_USER" | cut -d: -f6)"
+ROLE_ID="$(cat "${DEPLOY_HOME}/.vault-registry-promote-role-id")"
+SECRET_ID="$(cat "${DEPLOY_HOME}/.vault-registry-promote-secret-id")"
 VAULT_TOKEN="$(curl -sk -X POST "${VAULT_URL}/v1/auth/approle/login" \
     -d "{\"role_id\":\"${ROLE_ID}\",\"secret_id\":\"${SECRET_ID}\"}" \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["auth"]["client_token"])')"

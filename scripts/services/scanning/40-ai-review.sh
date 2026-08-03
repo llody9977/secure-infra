@@ -27,7 +27,7 @@ DD_URL="https://${DEFECTDOJO_ADDRESS}:8443"
 
 export AI_REVIEW_PROVIDER="${AI_REVIEW_PROVIDER:-ollama}"
 if [ "$AI_REVIEW_PROVIDER" = "ollama" ]; then
-    export OLLAMA_URL="http://$(resolve_host_ip llm):11434"
+    export OLLAMA_URL="https://$(resolve_host_ip llm):11435"
     export OLLAMA_MODEL
 elif [ "$AI_REVIEW_PROVIDER" = "anthropic" ] && [ -z "${ANTHROPIC_API_KEY:-}" ]; then
     echo "AI_REVIEW_PROVIDER=anthropic but ANTHROPIC_API_KEY is not set." >&2

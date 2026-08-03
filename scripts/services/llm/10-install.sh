@@ -18,7 +18,13 @@ source ../../../config/llm.env
 LLM_CONTAINER="llm"
 LLM_ZONE="$(host_entry_for "$LLM_CONTAINER" | cut -d: -f1)"
 LLM_ADDRESS="$(resolve_host_ip "$LLM_CONTAINER")"
-LLM_URL="http://${LLM_ADDRESS}:11434"
+LLM_FQDN="llm.${DOMAIN}"
+# Ollama itself has no TLS support at all — it only ever speaks plain HTTP.
+# 11434 (Ollama's own bind) is now loopback-only; the port every other
+# zone actually reaches is 11435, an nginx sidecar terminating TLS in
+# front of it (same shape as vault/10-install.sh's SSO-redirect sidecar,
+# minus the redirect page — pure TLS-terminating reverse proxy here).
+LLM_URL="https://${LLM_ADDRESS}:11435"
 OLLAMA_DOWNLOAD_URL="https://github.com/ollama/ollama/releases/download/v${OLLAMA_VERSION}/ollama-linux-amd64.tar.zst"
 
 if container_exists "$LLM_CONTAINER"; then
@@ -73,7 +79,13 @@ incus exec "$LLM_CONTAINER" -- bash -c '
 # this, it tries to mkdir /home/ollama, fails with permission denied, and
 # crash-loops forever. Confirmed by reading the actual failure in
 # journalctl rather than assuming.
-log "installing ollama systemd service (bound to all interfaces, not just loopback)"
+#
+# Bound to loopback only, not 0.0.0.0: Ollama has no TLS of its own, so
+# every other zone reaches it through the nginx TLS sidecar below instead
+# (port 11435) — binding Ollama itself to 0.0.0.0:11434 would leave a
+# second, plaintext path to the exact same API reachable cross-zone,
+# defeating the sidecar entirely.
+log "installing ollama systemd service (loopback-only — nginx sidecar below is the real cross-zone entry point)"
 SERVICE_FILE="$(mktemp)"
 cat > "$SERVICE_FILE" <<'EOF'
 [Unit]
@@ -85,7 +97,7 @@ Wants=network-online.target
 User=ollama
 Group=ollama
 Environment=HOME=/var/lib/ollama
-Environment=OLLAMA_HOST=0.0.0.0:11434
+Environment=OLLAMA_HOST=127.0.0.1:11434
 Environment=OLLAMA_MODELS=/var/lib/ollama/models
 ExecStart=/usr/local/bin/ollama serve
 Restart=on-failure
@@ -121,4 +133,60 @@ incus exec "$LLM_CONTAINER" -- curl -sf "http://127.0.0.1:11434/api/generate" \
     -d "{\"model\": \"${OLLAMA_MODEL}\", \"prompt\": \"Reply with exactly the word: ready\", \"stream\": false}" \
     | python3 -c "import json,sys; print(json.load(sys.stdin)['response'])"
 
-log "done. Ollama API: ${LLM_URL}  model: ${OLLAMA_MODEL}"
+log "installing nginx TLS-terminating sidecar in front of ollama"
+incus exec "$LLM_CONTAINER" -- bash -c \
+    'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y nginx-core openssl'
+
+if incus exec "$LLM_CONTAINER" -- test -f /etc/nginx/tls/llm.crt; then
+    log "llm sidecar TLS cert already exists, skipping"
+else
+    log "generating self-signed TLS cert for llm's sidecar"
+    incus exec "$LLM_CONTAINER" -- mkdir -p /etc/nginx/tls
+    incus exec "$LLM_CONTAINER" -- openssl req -x509 -newkey rsa:4096 -nodes -days 3650 \
+        -keyout /etc/nginx/tls/llm.key -out /etc/nginx/tls/llm.crt \
+        -subj "/CN=${LLM_FQDN}" \
+        -addext "subjectAltName=DNS:${LLM_FQDN},IP:${LLM_ADDRESS}"
+    incus exec "$LLM_CONTAINER" -- chmod 640 /etc/nginx/tls/llm.key
+fi
+
+LLM_NGINX_CONF="$(mktemp)"
+cat > "$LLM_NGINX_CONF" <<EOF
+server {
+    listen 11435 ssl;
+    server_name ${LLM_FQDN};
+    ssl_certificate /etc/nginx/tls/llm.crt;
+    ssl_certificate_key /etc/nginx/tls/llm.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    location / {
+        proxy_pass http://127.0.0.1:11434;
+        proxy_set_header Host \$http_host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_buffering off;
+        # the ai-review orchestrator's own client-side timeout is 900s
+        # (see scanning/ai_review_provider.py's comment on why) — nginx's
+        # own default proxy_read_timeout (60s) would kill a real review
+        # call long before that ever fires.
+        proxy_read_timeout 900;
+    }
+}
+EOF
+chmod 644 "$LLM_NGINX_CONF"
+REMOTE_LLM_NGINX_CONF="$(incus exec "$LLM_CONTAINER" -- cat /etc/nginx/conf.d/llm-tls.conf 2>/dev/null || true)"
+if [ "$REMOTE_LLM_NGINX_CONF" = "$(cat "$LLM_NGINX_CONF")" ]; then
+    log "llm sidecar nginx config already in place, skipping reload"
+else
+    incus file push "$LLM_NGINX_CONF" "$LLM_CONTAINER/etc/nginx/conf.d/llm-tls.conf"
+    incus exec "$LLM_CONTAINER" -- rm -f /etc/nginx/sites-enabled/default
+    incus exec "$LLM_CONTAINER" -- nginx -t
+    incus exec "$LLM_CONTAINER" -- systemctl enable --now nginx
+    incus exec "$LLM_CONTAINER" -- systemctl reload nginx
+fi
+rm -f "$LLM_NGINX_CONF"
+
+log "verifying the TLS sidecar actually proxies through to ollama"
+incus exec "$LLM_CONTAINER" -- curl -skf -o /dev/null "https://127.0.0.1:11435/api/version"
+
+log "done. Ollama API (via TLS sidecar): ${LLM_URL}  model: ${OLLAMA_MODEL}"

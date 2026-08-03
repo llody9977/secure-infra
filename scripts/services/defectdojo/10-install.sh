@@ -20,11 +20,13 @@ source ../../../config/networks/zones.env
 source ../../../config/dns/hosts.env
 source ../../../config/defectdojo.env
 source ../../../config/vault.env
+source ../../../config/vendor_images.env
 
 DEFECTDOJO_CONTAINER="defectdojo"
 DEFECTDOJO_ZONE="$(host_entry_for "$DEFECTDOJO_CONTAINER" | cut -d: -f1)"
 DEFECTDOJO_ADDRESS="$(resolve_host_ip "$DEFECTDOJO_CONTAINER")"
 DEFECTDOJO_FQDN="defectdojo.${DOMAIN}"
+REGISTRY_FQDN="registry.${DOMAIN}"
 REPO_URL="https://github.com/DefectDojo/django-DefectDojo.git"
 
 if container_exists "$DEFECTDOJO_CONTAINER"; then
@@ -191,6 +193,89 @@ req = urllib.request.Request('${VAULT_URL}/v1/secret/data/defectdojo/admin-creds
     headers={'X-Vault-Token': '${VAULT_ROOT_TOKEN}', 'Content-Type': 'application/json'}, method='POST')
 urllib.request.urlopen(req, context=ctx, timeout=30)
 "
+fi
+
+# --- Vendor-images retrofit: route DefectDojo's own images through the
+# same quarantine->trusted pipeline application images use, then run from
+# `trusted` instead of pulling postgres/valkey directly or running the
+# just-built django/nginx images straight off the local build. Checked
+# against the RUNNING containers' actual images, not just compose file
+# text (see registry/10-install.sh's identical fix for why: a prior run
+# can rewrite the file and then fail before `up -d` runs, leaving the
+# file and the running containers disagreeing).
+DEFECTDOJO_IMAGE_COUNT=6  # nginx, uwsgi, celerybeat, celeryworker, postgres, valkey (initializer is one-shot, excluded)
+RUNNING_FROM_TRUSTED="$(incus exec "$DEFECTDOJO_CONTAINER" -- bash -c "cd /opt/defectdojo && docker compose ps --format '{{.Image}}' | grep -c '${REGISTRY_FQDN}/trusted/' || true")"
+log "checking whether defectdojo's containers are already running from trusted (${RUNNING_FROM_TRUSTED:-0}/${DEFECTDOJO_IMAGE_COUNT})"
+if [ "${RUNNING_FROM_TRUSTED:-0}" -eq "$DEFECTDOJO_IMAGE_COUNT" ]; then
+    log "defectdojo's containers already run from trusted, skipping vendor-images retrofit"
+else
+    log "importing and promoting defectdojo's sidecar images (postgres, valkey)"
+    ../registry/import-and-promote-vendor-images.sh defectdojo
+
+    # The django/uwsgi/celerybeat/celeryworker/initializer services all
+    # share one built image; nginx is the other. Both are tagged locally
+    # under DefectDojo's own upstream-style names — import-and-promote-
+    # local-image.sh's own already_promoted() check means this is a no-op
+    # (no rebuild, no re-promote attempt against trusted's immutable tags)
+    # whenever this exact version has already been promoted before, which
+    # is what lets a same-version re-run skip straight to the repoint below
+    # without ever needing `docker compose build` again.
+    log "importing and promoting defectdojo's own built images (django, nginx)"
+    ../registry/import-and-promote-local-image.sh "$DEFECTDOJO_CONTAINER" \
+        "defectdojo/defectdojo-django:${DEFECTDOJO_VERSION}" "defectdojo-django:${DEFECTDOJO_VERSION}"
+    ../registry/import-and-promote-local-image.sh "$DEFECTDOJO_CONTAINER" \
+        "defectdojo/defectdojo-nginx:${DEFECTDOJO_VERSION}" "defectdojo-nginx:${DEFECTDOJO_VERSION}"
+
+    # Unlike Harbor's own repoint (registry/10-install.sh), defectdojo
+    # cannot `docker login`/`docker compose pull` from registry.home.arap
+    # at all — confirmed live ("context deadline exceeded"): mgmt-zone
+    # containers have no path into cicd-trusted:443, only the ingress zone
+    # does (see ingress/10-install.sh's ACL exception). So every image
+    # trusted needs to end up here via export-trusted-image.sh (docker
+    # save/load over `incus file`, not the network) BEFORE the repoint,
+    # and `docker compose pull` is skipped entirely afterward — compose's
+    # default pull_policy is "missing", so `up -d` uses what's already
+    # tagged locally and never tries to reach the registry itself.
+    log "fetching trusted images for defectdojo via the registry container (defectdojo itself has no network path to it)"
+    ../registry/export-trusted-image.sh "defectdojo-django:${DEFECTDOJO_VERSION}" "$DEFECTDOJO_CONTAINER"
+    ../registry/export-trusted-image.sh "defectdojo-nginx:${DEFECTDOJO_VERSION}" "$DEFECTDOJO_CONTAINER"
+    for entry in $VENDOR_IMAGES; do
+        entry_service="${entry%%:*}"
+        [ "$entry_service" = "defectdojo" ] || continue
+        rest="${entry#*:}"
+        image_name="${rest%%:*}"
+        upstream_ref="${rest#*:}"
+        tag="${upstream_ref##*:}"
+        ../registry/export-trusted-image.sh "${image_name}:${tag}" "$DEFECTDOJO_CONTAINER"
+    done
+
+    log "repointing defectdojo's compose file to reference trusted"
+    incus exec "$DEFECTDOJO_CONTAINER" -- sed -i \
+        -e "s|image: \"defectdojo/defectdojo-django:\${DJANGO_VERSION:-latest}\"|image: \"${REGISTRY_FQDN}/trusted/defectdojo-django:\${DJANGO_VERSION:-latest}\"|" \
+        -e "s|image: \"defectdojo/defectdojo-nginx:\${NGINX_VERSION:-latest}\"|image: \"${REGISTRY_FQDN}/trusted/defectdojo-nginx:\${NGINX_VERSION:-latest}\"|" \
+        /opt/defectdojo/docker-compose.yml
+
+    for entry in $VENDOR_IMAGES; do
+        entry_service="${entry%%:*}"
+        [ "$entry_service" = "defectdojo" ] || continue
+        rest="${entry#*:}"
+        image_name="${rest%%:*}"
+        upstream_ref="${rest#*:}"
+        tag="${upstream_ref##*:}"
+        incus exec "$DEFECTDOJO_CONTAINER" -- sed -i \
+            "s|image: ${upstream_ref}\(@sha256:[a-f0-9]*\)\?|image: ${REGISTRY_FQDN}/trusted/${image_name}:${tag}|" \
+            /opt/defectdojo/docker-compose.yml
+    done
+
+    log "recreating defectdojo's stack (images already local via the export step above, no pull needed or possible)"
+    incus exec "$DEFECTDOJO_CONTAINER" -- bash -c 'cd /opt/defectdojo && docker compose -f docker-compose.yml -f docker-compose.override.https.yml up -d'
+
+    log "waiting for defectdojo to come back up"
+    for _ in $(seq 1 30); do
+        code="$(incus exec "$DEFECTDOJO_CONTAINER" -- curl -sk -o /dev/null -w '%{http_code}' "https://${DEFECTDOJO_FQDN}/login" || true)"
+        [ "$code" = "200" ] && break
+        sleep 3
+    done
 fi
 
 log "done. UI: https://${DEFECTDOJO_FQDN}:8443 — admin password in /root/defectdojo-admin-password inside '$DEFECTDOJO_CONTAINER' (600, root-only, never committed)"

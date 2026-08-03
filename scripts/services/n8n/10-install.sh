@@ -179,10 +179,18 @@ AUTHORIZED_KEYS="${DEPLOY_HOME}/.ssh/authorized_keys"
 # leaving a stale forced-command in place (this line changed once already:
 # it used to point straight at run-all.sh before the promotion pipeline
 # needed n8n to trigger more than one action).
+# The tmp-file redirect has to happen INSIDE the sudo'd shell, not this
+# (root, since the whole script runs under `sudo`) one — a redirect set
+# up by the parent shell creates the file as root regardless of which
+# user the piped command runs as, and `mv` preserves that root ownership
+# onto the final file, silently breaking every future write by the
+# deploy user (confirmed live: this exact bug, on this exact pattern,
+# once runner/10-install.sh's own copy of it ran against an
+# already-existing authorized_keys — this file, first written correctly
+# since it didn't exist yet the very first time n8n's own section ran).
 log "ensuring n8n's public key is in ${AUTHORIZED_KEYS} (forced-command: n8n-dispatch.sh only)"
 if [ -f "$AUTHORIZED_KEYS" ]; then
-    sudo -u "$DEPLOY_USER" grep -vF "n8n@n8n" "$AUTHORIZED_KEYS" > "${AUTHORIZED_KEYS}.tmp" || true
-    sudo -u "$DEPLOY_USER" mv "${AUTHORIZED_KEYS}.tmp" "$AUTHORIZED_KEYS"
+    sudo -u "$DEPLOY_USER" bash -c "grep -vF 'n8n@n8n' '$AUTHORIZED_KEYS' > '${AUTHORIZED_KEYS}.tmp' || true; mv '${AUTHORIZED_KEYS}.tmp' '$AUTHORIZED_KEYS'"
 fi
 echo "${FORCED_COMMAND} ${N8N_PUBKEY}" | sudo -u "$DEPLOY_USER" tee -a "$AUTHORIZED_KEYS" >/dev/null
 
@@ -196,18 +204,33 @@ VAULT_ADDRESS="$(resolve_host_ip vault)"
 VAULT_URL="https://${VAULT_ADDRESS}:8200"
 VAULT_ROOT_TOKEN="$(incus exec vault -- python3 -c "import json; print(json.load(open('/root/vault-init-credentials.json'))['root_token'])")"
 
+# Trust the internal CA on both this deploying host and n8n's own
+# container, so calls that verify VAULT's identity below can drop -k —
+# same reasoning and pattern as registry/10-install.sh's identical setup
+# (Vault's cert is real and CA-trust is established once, before this
+# ever runs, unlike n8n's own loopback health checks above, which stay
+# -k since 127.0.0.1 never matches any cert's SAN regardless).
+CA_CERT_PEM="$(curl -sk "${VAULT_URL}/v1/pki/ca/pem")"
+# Validated before use — see registry/10-install.sh's identical check for
+# why: Vault can return a JSON error body here instead of a cert (e.g.
+# audit log disk full, which makes Vault fail every request closed), and
+# that garbage would otherwise get silently written into a trust store.
+echo "$CA_CERT_PEM" | openssl x509 -noout >/dev/null 2>&1 || { echo "failed to fetch a valid CA cert from vault (pki/ca/pem) — got: ${CA_CERT_PEM}" >&2; exit 1; }
+trust_internal_ca "" "$CA_CERT_PEM"
+trust_internal_ca "$N8N_CONTAINER" "$CA_CERT_PEM"
+
 # Additive: n8n's credential encryption key already lives in-container
 # (/root/n8n-credentials.env, 600, root-only) — also written to Vault for
 # a single secrets inventory, same as Harbor's and DefectDojo's admin
 # passwords. Doesn't change what n8n's own systemd unit reads.
-N8N_KEY_KV_CODE="$(curl -sk -o /dev/null -w '%{http_code}' "${VAULT_URL}/v1/secret/data/n8n/encryption-key" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
+N8N_KEY_KV_CODE="$(curl -s -o /dev/null -w '%{http_code}' "${VAULT_URL}/v1/secret/data/n8n/encryption-key" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
 if [ "$N8N_KEY_KV_CODE" != "200" ]; then
     log "writing n8n's encryption key into vault (secret/data/n8n/encryption-key)"
     python3 -c "
 import json, ssl, urllib.request
+# Real verification, not ssl.CERT_NONE: this host now trusts the
+# internal CA (trust_internal_ca "" ... above).
 ctx = ssl.create_default_context()
-ctx.check_hostname = False
-ctx.verify_mode = ssl.CERT_NONE
 data = json.dumps({'data': {'encryption_key': '${N8N_ENCRYPTION_KEY}'}}).encode()
 req = urllib.request.Request('${VAULT_URL}/v1/secret/data/n8n/encryption-key', data=data,
     headers={'X-Vault-Token': '${VAULT_ROOT_TOKEN}', 'Content-Type': 'application/json'}, method='POST')
@@ -217,20 +240,20 @@ fi
 
 log "ensuring vault policy + AppRole exist for n8n's PKI cert"
 N8N_POLICY_JSON='{"policy": "path \"pki/issue/n8n\" {\n  capabilities = [\"create\", \"update\"]\n}"}'
-curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/n8n-pki-issue" \
+curl -s -X PUT "${VAULT_URL}/v1/sys/policies/acl/n8n-pki-issue" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "$N8N_POLICY_JSON" >/dev/null
 
-curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/n8n" \
+curl -s -X POST "${VAULT_URL}/v1/auth/approle/role/n8n" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
     -d '{"token_policies": "n8n-pki-issue", "token_no_default_policy": true, "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
     >/dev/null
 
-curl -sk -X POST "${VAULT_URL}/v1/pki/roles/n8n" \
+curl -s -X POST "${VAULT_URL}/v1/pki/roles/n8n" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
     -d "{\"allowed_domains\": \"${N8N_FQDN}\", \"allow_subdomains\": false, \"allow_bare_domains\": true, \"max_ttl\": \"${VAULT_PKI_LEAF_TTL}\", \"ttl\": \"${VAULT_PKI_LEAF_TTL}\"}" \
     >/dev/null
 
-N8N_ROLE_ID="$(curl -sk "${VAULT_URL}/v1/auth/approle/role/n8n/role-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+N8N_ROLE_ID="$(curl -s "${VAULT_URL}/v1/auth/approle/role/n8n/role-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["role_id"])')"
 
 log "provisioning n8n's Vault AppRole credentials for PKI issuance"
@@ -243,7 +266,7 @@ incus exec "$N8N_CONTAINER" -- chmod 600 /root/vault-role-id
 if incus exec "$N8N_CONTAINER" -- test -f /root/vault-secret-id; then
     log "n8n already has a vault secret_id, skipping generation"
 else
-    N8N_SECRET_ID="$(curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/n8n/secret-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+    N8N_SECRET_ID="$(curl -s -X POST "${VAULT_URL}/v1/auth/approle/role/n8n/secret-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
         | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["secret_id"])')"
     TMP_SECRET_ID="$(mktemp)"
     printf '%s' "$N8N_SECRET_ID" > "$TMP_SECRET_ID"
@@ -268,12 +291,12 @@ fi
 echo "n8n-cert-renew: cert expiring within ${VAULT_PKI_RENEW_BEFORE_DAYS} days, renewing"
 ROLE_ID="\$(cat /root/vault-role-id)"
 SECRET_ID="\$(cat /root/vault-secret-id)"
-VAULT_TOKEN="\$(curl -sk -X POST "${VAULT_URL}/v1/auth/approle/login" \\
+VAULT_TOKEN="\$(curl -s -X POST "${VAULT_URL}/v1/auth/approle/login" \\
     -d "{\\"role_id\\":\\"\${ROLE_ID}\\",\\"secret_id\\":\\"\${SECRET_ID}\\"}" \\
     | jq -r .auth.client_token)"
 [ -n "\$VAULT_TOKEN" ] && [ "\$VAULT_TOKEN" != "null" ] || { echo "n8n-cert-renew: vault auth failed" >&2; exit 1; }
 
-CERT_JSON="\$(curl -sk -X POST "${VAULT_URL}/v1/pki/issue/n8n" -H "X-Vault-Token: \${VAULT_TOKEN}" \\
+CERT_JSON="\$(curl -s -X POST "${VAULT_URL}/v1/pki/issue/n8n" -H "X-Vault-Token: \${VAULT_TOKEN}" \\
     -d '{"common_name":"${N8N_FQDN}","ttl":"${VAULT_PKI_LEAF_TTL}"}')"
 echo "\$CERT_JSON" | python3 -c 'import json,sys
 d = json.load(sys.stdin)["data"]

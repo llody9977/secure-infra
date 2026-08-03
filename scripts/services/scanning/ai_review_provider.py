@@ -28,7 +28,7 @@ ANTHROPIC_MODEL = "claude-sonnet-4-5"
 ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
 
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:7b")
-OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "https://127.0.0.1:11435")
 
 REVIEW_SYSTEM_PROMPT = """You are a security analyst triaging vulnerability scan findings for a homelab/small-org CI-CD infrastructure. You will be given one finding at a time with full context: the CVE/secret detail, EPSS score, CISA KEV/ransomware status, a best-effort reachability signal, and the asset's business criticality/role/zone.
 
@@ -65,6 +65,13 @@ def _review_finding_ollama(context: dict) -> dict:
         f"{OLLAMA_URL}/api/chat", data=body,
         headers={"Content-Type": "application/json"}, method="POST",
     )
+    # llm's nginx sidecar (scripts/services/llm/10-install.sh) uses a
+    # bootstrap self-signed cert, same as DefectDojo/idp's own bootstrap
+    # certs elsewhere in this repo — this traffic never leaves the mgmt
+    # zone, so skipping verification here carries no real MITM exposure.
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
     # 900s, not a "generous-sounding" round number picked in the abstract —
     # measured directly on this deployment: a real review prompt against
     # qwen2.5:7b took ~310s even from a fully cooled start (see
@@ -72,7 +79,7 @@ def _review_finding_ollama(context: dict) -> dict:
     # timeout here caused every single review to fail with "timed out"
     # once run for real, not just the quick smoke-test prompts used while
     # building the orchestration.
-    with urllib.request.urlopen(req, timeout=900) as resp:
+    with urllib.request.urlopen(req, timeout=900, context=ctx) as resp:
         response = json.loads(resp.read())
 
     text = response["message"]["content"].strip()

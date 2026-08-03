@@ -87,14 +87,28 @@ incus network acl rule add "$mgmt_acl" ingress \
     action=allow protocol=tcp destination_port=8200 source="$all_cidrs" \
     description="Vault API from all zones"
 
-# Explicit allow: the local LLM's API (tcp/11434, Ollama's default), reachable
-# by every zone, into mgmt only — same shared-core-service pattern. The
-# scanning pipeline's AI-review step (scripts/services/scanning/) calls this
-# from the host, which already reaches mgmt the same way it reaches dns01.
-incus network acl rule remove "$mgmt_acl" ingress protocol=tcp destination_port=11434 --force 2>/dev/null || true
+# Explicit allow: Vault's SSO-redirect nginx sidecar (tcp/8202,
+# vault/10-install.sh) — a separate port from Vault's own 8200 above,
+# deliberately not replacing it: this is what lets ingress route browser
+# traffic through the auto-redirect-to-SSO page while every existing
+# AppRole/PKI/host-side script keeps using Vault's real 8200 directly,
+# completely unaffected.
+incus network acl rule remove "$mgmt_acl" ingress protocol=tcp destination_port=8202 --force 2>/dev/null || true
 incus network acl rule add "$mgmt_acl" ingress \
-    action=allow protocol=tcp destination_port=11434 source="$all_cidrs" \
-    description="Local LLM API from all zones"
+    action=allow protocol=tcp destination_port=8202 source="$all_cidrs" \
+    description="Vault SSO-redirect sidecar from all zones"
+
+# Explicit allow: the local LLM's API (tcp/11435 — nginx TLS sidecar in
+# front of Ollama, which has no TLS of its own; llm/10-install.sh binds
+# the real Ollama process to loopback only), reachable by every zone,
+# into mgmt only — same shared-core-service pattern. The scanning
+# pipeline's AI-review step (scripts/services/scanning/) calls this from
+# the host, which already reaches mgmt the same way it reaches dns01.
+incus network acl rule remove "$mgmt_acl" ingress protocol=tcp destination_port=11434 --force 2>/dev/null || true
+incus network acl rule remove "$mgmt_acl" ingress protocol=tcp destination_port=11435 --force 2>/dev/null || true
+incus network acl rule add "$mgmt_acl" ingress \
+    action=allow protocol=tcp destination_port=11435 source="$all_cidrs" \
+    description="Local LLM API (TLS sidecar) from all zones"
 
 # Explicit allow: n8n's API/UI (tcp/5678), reachable by every zone, into
 # mgmt only — same shared-core-service pattern. n8n itself reaches out to
@@ -106,6 +120,33 @@ incus network acl rule remove "$mgmt_acl" ingress protocol=tcp destination_port=
 incus network acl rule add "$mgmt_acl" ingress \
     action=allow protocol=tcp destination_port=5678 source="$all_cidrs" \
     description="n8n API/UI from all zones"
+
+# Explicit allow: Authentik's API/UI (tcp/9443), reachable by every zone,
+# into mgmt only — same shared-core-service pattern. Harbor/DefectDojo/
+# Vault all need to reach this for OIDC discovery/token exchange once
+# wired up (scripts/services/idp/), the same way every zone already
+# needs dns01.
+incus network acl rule remove "$mgmt_acl" ingress protocol=tcp destination_port=9443 --force 2>/dev/null || true
+incus network acl rule add "$mgmt_acl" ingress \
+    action=allow protocol=tcp destination_port=9443 source="$all_cidrs" \
+    description="Authentik IdP API/UI from all zones"
+
+# Explicit allow: Authentik's OWN port-443 listener (idp/10-install.sh
+# maps 443->9443 on that container, alongside the 9443 above), reachable
+# by every zone, into mgmt. Not redundant with the 9443 rule above — this
+# is what fixes a real bug: Authentik echoes back whatever host:port a
+# request arrived on into every URL it returns (issuer,
+# authorization_endpoint, ...), so a server-side OIDC discovery call made
+# on :9443 gets Authentik to hand the BROWSER a :9443 redirect too — and
+# port 9443 was never exposed to the LAN (only ingress's port 443 is),
+# so the browser can't complete it. Reaching idp on port 443 instead
+# means the discovery call and the browser's own redirect echo back the
+# exact same host:port, which both sides can actually reach. Confirmed
+# live: this is exactly what broke Harbor's OIDC login button.
+incus network acl rule remove "$mgmt_acl" ingress protocol=tcp destination_port=443 --force 2>/dev/null || true
+incus network acl rule add "$mgmt_acl" ingress \
+    action=allow protocol=tcp destination_port=443 source="$all_cidrs" \
+    description="Authentik IdP OIDC discovery (matches browser-facing port) from all zones"
 
 log "zones and default-deny ACLs in place"
 incus network list

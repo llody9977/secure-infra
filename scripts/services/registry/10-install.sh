@@ -7,8 +7,14 @@
 #   - `quarantine` — where freshly-built images land first. Mutable.
 #   - `trusted`    — only ever receives images copied in by the promotion
 #     pipeline (scripts/services/registry/promote-image.sh) after the
-#     scanning/enrichment/risk-evaluation steps clear them. Immutable tags,
-#     "prevent vulnerable images from running" enabled as a backstop.
+#     scanning/enrichment/risk-evaluation steps clear them. Immutable tags.
+#     Harbor's own "prevent vulnerable images from running" project policy
+#     is deliberately NOT enabled here: it blocks on raw CVE severity alone
+#     (any Critical present = blocked), which conflicts with and duplicates
+#     30-evaluate-promotion.py's actual gate (KEV/EPSS-based, not raw
+#     severity) — confirmed live that it 412'd pulls of images our own
+#     pipeline had already correctly promoted, since nearly every base
+#     image carries some unpatched-but-unexploited Critical CVE.
 # "Present in trusted" means "approved" — nothing is ever pushed there
 # directly. config/dns/hosts.env places this container; nothing here
 # should need editing to retarget to a different domain/subnet plan.
@@ -20,6 +26,7 @@ source ../../../config/common.env
 source ../../../config/networks/zones.env
 source ../../../config/dns/hosts.env
 source ../../../config/vault.env
+source ../../../config/vendor_images.env
 
 # Pin to a specific release + its published digest (verified before
 # extracting) rather than trusting whatever "latest" resolves to later.
@@ -166,6 +173,17 @@ done
 # still empty: if something's actually been pushed there, that's a sign
 # of a real, unexpected usage pattern worth looking at by hand rather than
 # silently deleting content.
+# Harbor's own self-referential API calls below (this one and the rest
+# of this file that hit $REGISTRY_FQDN) deliberately keep `-k`, unlike
+# the Vault-targeting calls above: they run during Harbor's OWN bootstrap
+# sequence, where the same code path executes both on a genuinely fresh
+# install (Harbor's cert is still the self-signed placeholder — can
+# never verify, CA trust or not) and on every later idempotent re-run
+# (Harbor's cert is PKI-issued by then). Making -k conditional on which
+# state a given run finds itself in isn't worth the fragility for calls
+# that are inherently low-risk anyway — a container calling its own
+# externally-facing hostname, resolved to itself, isn't a path anything
+# outside that same container could plausibly intercept.
 log "removing harbor's default public 'library' project, if still empty"
 incus exec "$REGISTRY_CONTAINER" -- bash -c "
     set -e
@@ -212,7 +230,11 @@ incus exec "$REGISTRY_CONTAINER" -- bash -c "
     fi
 "
 
-log "enabling 'prevent vulnerable images from running' on '$REGISTRY_PROJECT' (defense-in-depth backstop)"
+# Explicitly forced to false (not just "never enabled") because an
+# earlier version of this script did turn it on, and a live deployment
+# that already has it set needs this to actively undo it, not merely
+# skip re-setting it.
+log "ensuring 'prevent vulnerable images from running' stays OFF on '$REGISTRY_PROJECT' (superseded by 30-evaluate-promotion.py's KEV/EPSS gate)"
 incus exec "$REGISTRY_CONTAINER" -- bash -c "
     set -e
     PW='${HARBOR_ADMIN_PASSWORD}'
@@ -220,7 +242,7 @@ incus exec "$REGISTRY_CONTAINER" -- bash -c "
         | python3 -c 'import sys,json; print(json.load(sys.stdin)[0][\"project_id\"])')
     curl -sk -f -u \"admin:\$PW\" -X PUT \"https://${REGISTRY_FQDN}/api/v2.0/projects/\$PROJECT_ID\" \
       -H 'Content-Type: application/json' \
-      -d '{\"metadata\": {\"prevent_vul\": \"true\", \"severity\": \"critical\"}}'
+      -d '{\"metadata\": {\"prevent_vul\": \"false\"}}'
 "
 
 # --- RBAC: three robot accounts, each scoped to exactly one capability, so
@@ -238,19 +260,54 @@ VAULT_ADDRESS="$(resolve_host_ip vault)"
 VAULT_URL="https://${VAULT_ADDRESS}:8200"
 VAULT_ROOT_TOKEN="$(incus exec vault -- python3 -c "import json; print(json.load(open('/root/vault-init-credentials.json'))['root_token'])")"
 
+# Trust the internal CA on both this deploying host and the registry
+# container itself, so calls that verify VAULT's identity specifically
+# can drop -k below — Vault is the one thing every script here calls out
+# to that's guaranteed to already have a real PKI-issued cert regardless
+# of bootstrap-vs-idempotent-rerun state (it's deployed and PKI-swapped
+# once, before anything else runs), unlike Harbor's own self-referential
+# calls further down, which deliberately keep -k (see their own comments).
+# The CA fetch itself has to stay -k: this is the one unavoidable
+# bootstrap step that establishes trust from nothing, using Vault's own
+# public, unauthenticated pki/ca/pem endpoint.
+CA_CERT_PEM="$(curl -sk "${VAULT_URL}/v1/pki/ca/pem")"
+# Confirmed live: Vault can return a JSON error body here instead of a
+# cert (this exact endpoint 500'd with {"errors":["internal error"]}
+# when the audit log's disk was full — Vault fails every request
+# closed, even public unauthenticated ones, if it can't write its audit
+# trail) — and that garbage was blindly written into the host's AND this
+# container's system trust store by trust_internal_ca below, silently
+# breaking every verified curl call using it until caught by hand.
+# Validating the response is an actual certificate before trusting it
+# anywhere turns that into a clear failure here instead.
+echo "$CA_CERT_PEM" | openssl x509 -noout >/dev/null 2>&1 || { echo "failed to fetch a valid CA cert from vault (pki/ca/pem) — got: ${CA_CERT_PEM}" >&2; exit 1; }
+trust_internal_ca "" "$CA_CERT_PEM"
+trust_internal_ca "$REGISTRY_CONTAINER" "$CA_CERT_PEM"
+
+# From here down, every call to VAULT_URL (host-side, or from inside
+# $REGISTRY_CONTAINER — e.g. harbor-cert-renew.sh's own Vault calls) uses
+# plain `curl -s`, not `-k`: both sides now trust the CA that issues
+# Vault's cert, and Vault's own cert is real by the time anything else in
+# this repo runs (it's PKI-swapped once, during its own bootstrap, before
+# other services are deployed). Harbor's OWN self-referential API calls
+# below (creating projects/robots against $REGISTRY_FQDN) deliberately
+# stay `-k` — see their own reasoning where they first appear.
+
 # Harbor's admin password already lives in-container (/root/harbor-admin-
 # password, 600, root-only) — this is purely additive, for a single Vault-
 # wide secrets inventory rather than credentials scattered across N
 # containers' own root filesystems with no central audit trail. Doesn't
 # change how Harbor itself boots/authenticates.
-HARBOR_ADMIN_KV_CODE="$(curl -sk -o /dev/null -w '%{http_code}' "${VAULT_URL}/v1/secret/data/registry/admin-creds" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
+HARBOR_ADMIN_KV_CODE="$(curl -s -o /dev/null -w '%{http_code}' "${VAULT_URL}/v1/secret/data/registry/admin-creds" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
 if [ "$HARBOR_ADMIN_KV_CODE" != "200" ]; then
     log "writing harbor's admin password into vault (secret/data/registry/admin-creds)"
     python3 -c "
 import json, ssl, urllib.request
+# Real verification, not ssl.CERT_NONE: this host now trusts the
+# internal CA (trust_internal_ca "" ... above), and
+# ssl.create_default_context() picks up the system trust store
+# automatically, so Vault's cert verifies properly here.
 ctx = ssl.create_default_context()
-ctx.check_hostname = False
-ctx.verify_mode = ssl.CERT_NONE
 data = json.dumps({'data': {'username': 'admin', 'password': '${HARBOR_ADMIN_PASSWORD}'}}).encode()
 req = urllib.request.Request('${VAULT_URL}/v1/secret/data/registry/admin-creds', data=data,
     headers={'X-Vault-Token': '${VAULT_ROOT_TOKEN}', 'Content-Type': 'application/json'}, method='POST')
@@ -263,7 +320,7 @@ create_or_reuse_robot() {
     local vault_kv_path="secret/data/registry/robot-${robot_name}"
 
     local http_code
-    http_code="$(curl -sk -o /dev/null -w '%{http_code}' "${VAULT_URL}/v1/${vault_kv_path}" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
+    http_code="$(curl -s -o /dev/null -w '%{http_code}' "${VAULT_URL}/v1/${vault_kv_path}" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
     if [ "$http_code" = "200" ]; then
         log "robot '$robot_name' secret already in vault, skipping"
         return
@@ -303,9 +360,11 @@ for r in robots:
     log "writing robot '$robot_name' secret into vault (${vault_kv_path})"
     python3 -c "
 import json, ssl, urllib.request
+# Real verification, not ssl.CERT_NONE: this host now trusts the
+# internal CA (trust_internal_ca "" ... above), and
+# ssl.create_default_context() picks up the system trust store
+# automatically, so Vault's cert verifies properly here.
 ctx = ssl.create_default_context()
-ctx.check_hostname = False
-ctx.verify_mode = ssl.CERT_NONE
 data = json.dumps({'data': {'name': '${ROBOT_FULL_NAME}', 'secret': '${ROBOT_SECRET}'}}).encode()
 req = urllib.request.Request('${VAULT_URL}/v1/${vault_kv_path}', data=data,
     headers={'X-Vault-Token': '${VAULT_ROOT_TOKEN}', 'Content-Type': 'application/json'}, method='POST')
@@ -385,15 +444,15 @@ DEPLOY_HOME="$(getent passwd "$DEPLOY_USER" | cut -d: -f6)"
 
 log "ensuring vault policy + AppRole exist for promote-image.sh/reject-image.sh"
 PROMOTE_POLICY_JSON='{"policy": "path \"secret/data/registry/robot-promote\" {\n  capabilities = [\"read\"]\n}"}'
-curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/registry-promote-read" \
+curl -s -X PUT "${VAULT_URL}/v1/sys/policies/acl/registry-promote-read" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "$PROMOTE_POLICY_JSON" >/dev/null
 
-curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/registry-promote" \
+curl -s -X POST "${VAULT_URL}/v1/auth/approle/role/registry-promote" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
     -d '{"token_policies": "registry-promote-read", "token_no_default_policy": true, "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
     >/dev/null
 
-PROMOTE_ROLE_ID="$(curl -sk "${VAULT_URL}/v1/auth/approle/role/registry-promote/role-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+PROMOTE_ROLE_ID="$(curl -s "${VAULT_URL}/v1/auth/approle/role/registry-promote/role-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["role_id"])')"
 
 ROLE_ID_FILE="${DEPLOY_HOME}/.vault-registry-promote-role-id"
@@ -405,7 +464,7 @@ sudo -u "$DEPLOY_USER" chmod 600 "$ROLE_ID_FILE"
 if [ -f "$SECRET_ID_FILE" ]; then
     log "registry-promote already has a vault secret_id, skipping generation"
 else
-    PROMOTE_SECRET_ID="$(curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/registry-promote/secret-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+    PROMOTE_SECRET_ID="$(curl -s -X POST "${VAULT_URL}/v1/auth/approle/role/registry-promote/secret-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
         | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["secret_id"])')"
     printf '%s' "$PROMOTE_SECRET_ID" | sudo -u "$DEPLOY_USER" tee "$SECRET_ID_FILE" >/dev/null
     sudo -u "$DEPLOY_USER" chmod 600 "$SECRET_ID_FILE"
@@ -439,20 +498,20 @@ incus exec "$REGISTRY_CONTAINER" -- bash -c "
 # templating language.
 log "ensuring vault policy + AppRole exist for harbor's PKI cert"
 HARBOR_POLICY_JSON='{"policy": "path \"pki/issue/harbor\" {\n  capabilities = [\"create\", \"update\"]\n}"}'
-curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/harbor-pki-issue" \
+curl -s -X PUT "${VAULT_URL}/v1/sys/policies/acl/harbor-pki-issue" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "$HARBOR_POLICY_JSON" >/dev/null
 
-curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/harbor" \
+curl -s -X POST "${VAULT_URL}/v1/auth/approle/role/harbor" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
     -d '{"token_policies": "harbor-pki-issue", "token_no_default_policy": true, "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
     >/dev/null
 
-curl -sk -X POST "${VAULT_URL}/v1/pki/roles/harbor" \
+curl -s -X POST "${VAULT_URL}/v1/pki/roles/harbor" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
     -d "{\"allowed_domains\": \"${REGISTRY_FQDN}\", \"allow_subdomains\": false, \"allow_bare_domains\": true, \"max_ttl\": \"${VAULT_PKI_LEAF_TTL}\", \"ttl\": \"${VAULT_PKI_LEAF_TTL}\"}" \
     >/dev/null
 
-HARBOR_ROLE_ID="$(curl -sk "${VAULT_URL}/v1/auth/approle/role/harbor/role-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+HARBOR_ROLE_ID="$(curl -s "${VAULT_URL}/v1/auth/approle/role/harbor/role-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["role_id"])')"
 
 log "provisioning harbor's Vault AppRole credentials for PKI issuance"
@@ -465,7 +524,7 @@ incus exec "$REGISTRY_CONTAINER" -- chmod 600 /root/vault-role-id
 if incus exec "$REGISTRY_CONTAINER" -- test -f /root/vault-secret-id; then
     log "harbor already has a vault secret_id, skipping generation"
 else
-    HARBOR_SECRET_ID="$(curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/harbor/secret-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+    HARBOR_SECRET_ID="$(curl -s -X POST "${VAULT_URL}/v1/auth/approle/role/harbor/secret-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
         | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["secret_id"])')"
     TMP_SECRET_ID="$(mktemp)"
     printf '%s' "$HARBOR_SECRET_ID" > "$TMP_SECRET_ID"
@@ -479,7 +538,18 @@ HARBOR_RENEW_SCRIPT="$(mktemp)"
 cat > "$HARBOR_RENEW_SCRIPT" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-CERT_PATH=/etc/harbor/ssl/${REGISTRY_FQDN}.crt
+# NOT /etc/harbor/ssl — confirmed live (harbor's actual TLS listener
+# stuck on its original ~2-year self-signed cert the whole time despite
+# this renewal script "successfully" running against a different file):
+# /etc/harbor/ssl is only ever read ONCE, by Harbor's own ./install.sh at
+# initial bootstrap (it copies harbor.yml's referenced cert into
+# /data/secret/cert/ at that point and never looks at it again). The
+# 'proxy' (nginx) service — the one actually terminating external TLS —
+# reads /data/secret/cert/server.{crt,key} directly (bind-mounted as
+# /etc/cert in its own compose service definition), for the life of the
+# deployment. That's the file that actually needs renewing.
+CERT_PATH=/data/secret/cert/server.crt
+KEY_PATH=/data/secret/cert/server.key
 RENEW_BEFORE_SECONDS=\$(( ${VAULT_PKI_RENEW_BEFORE_DAYS} * 86400 ))
 
 if openssl x509 -checkend "\$RENEW_BEFORE_SECONDS" -noout -in "\$CERT_PATH" 2>/dev/null; then
@@ -490,27 +560,35 @@ fi
 echo "harbor-cert-renew: cert expiring within ${VAULT_PKI_RENEW_BEFORE_DAYS} days, renewing"
 ROLE_ID="\$(cat /root/vault-role-id)"
 SECRET_ID="\$(cat /root/vault-secret-id)"
-VAULT_TOKEN="\$(curl -sk -X POST "${VAULT_URL}/v1/auth/approle/login" \\
+VAULT_TOKEN="\$(curl -s -X POST "${VAULT_URL}/v1/auth/approle/login" \\
     -d "{\\"role_id\\":\\"\${ROLE_ID}\\",\\"secret_id\\":\\"\${SECRET_ID}\\"}" \\
     | jq -r .auth.client_token)"
 [ -n "\$VAULT_TOKEN" ] && [ "\$VAULT_TOKEN" != "null" ] || { echo "harbor-cert-renew: vault auth failed" >&2; exit 1; }
 
-CERT_JSON="\$(curl -sk -X POST "${VAULT_URL}/v1/pki/issue/harbor" -H "X-Vault-Token: \${VAULT_TOKEN}" \\
+CERT_JSON="\$(curl -s -X POST "${VAULT_URL}/v1/pki/issue/harbor" -H "X-Vault-Token: \${VAULT_TOKEN}" \\
     -d '{"common_name":"${REGISTRY_FQDN}","ttl":"${VAULT_PKI_LEAF_TTL}"}')"
 echo "\$CERT_JSON" | python3 -c 'import json,sys
 d = json.load(sys.stdin)["data"]
 print(d["certificate"])
 print("\n".join(d["ca_chain"]))' > "\$CERT_PATH"
-echo "\$CERT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["private_key"])' > /etc/harbor/ssl/${REGISTRY_FQDN}.key
-chmod 640 /etc/harbor/ssl/${REGISTRY_FQDN}.key
+echo "\$CERT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["private_key"])' > "\$KEY_PATH"
+# Matches the ownership/mode Harbor's own prepare step already used for
+# these exact files (uid/gid 10000 — Harbor's internal non-root
+# container user, confirmed via \`ls -la\` on the live deployment) — the
+# 'proxy' container can't read root-owned files regardless of the
+# standard permission bits, since this bind mount doesn't remap UIDs.
+chown 10000:10000 "\$CERT_PATH" "\$KEY_PATH"
+chmod 600 "\$CERT_PATH" "\$KEY_PATH"
 
-# NOT "systemctl restart docker" — confirmed against the live deployment
-# that restarting the docker daemon does not bring Harbor's own
-# containers back up on its own (they exited and stayed down, "Exited
-# (128)", until docker compose was told to reconcile state again). Harbor
-# reads its TLS files at container start, so its own compose stack needs
-# an explicit "up -d" to actually pick up the new cert.
-cd /opt/harbor && docker compose up -d
+# NOT "docker compose up -d" — these are bind-mounted files, not baked
+# into any image, so changing them isn't a compose CONFIG change and
+# \`up -d\` wouldn't recreate/restart anything. An explicit restart of
+# just the service that actually reads them is what picks up the new
+# cert (same lesson as idp's own cert-renewal script, and NOT
+# "systemctl restart docker" either — confirmed earlier in this repo's
+# history that restarting the docker daemon doesn't bring Harbor's own
+# containers back up on its own).
+cd /opt/harbor && docker compose restart proxy
 echo "harbor-cert-renew: done"
 EOF
 incus file push "$HARBOR_RENEW_SCRIPT" "$REGISTRY_CONTAINER/usr/local/bin/harbor-cert-renew.sh"
@@ -548,10 +626,12 @@ incus exec "$REGISTRY_CONTAINER" -- systemctl daemon-reload
 incus exec "$REGISTRY_CONTAINER" -- systemctl enable --now harbor-cert-renew.timer
 
 # First real issuance happens now rather than waiting for the daily timer
-# — same "already PKI-issued?" check as Vault's own cert (issuer, not CN:
-# the bootstrap self-signed cert has the identical CN, so a CN check would
-# never detect the difference).
-CURRENT_ISSUER="$(incus exec "$REGISTRY_CONTAINER" -- openssl x509 -noout -issuer -in "/etc/harbor/ssl/${REGISTRY_FQDN}.crt" 2>/dev/null || true)"
+# — checked against /data/secret/cert/server.crt (what's actually served),
+# not /etc/harbor/ssl (bootstrap-only, never consulted again — see the
+# renewal script's own comment for how this was confirmed live). Issuer,
+# not CN: the bootstrap self-signed cert has the identical CN, so a CN
+# check would never detect the difference.
+CURRENT_ISSUER="$(incus exec "$REGISTRY_CONTAINER" -- openssl x509 -noout -issuer -in /data/secret/cert/server.crt 2>/dev/null || true)"
 if echo "$CURRENT_ISSUER" | grep -q "Internal CA"; then
     log "harbor's cert is already PKI-issued, skipping initial issuance"
 else
@@ -561,10 +641,266 @@ else
     # removing the file first is what actually forces this one issuance;
     # calling the script against the still-present self-signed cert would
     # just no-op.
-    incus exec "$REGISTRY_CONTAINER" -- rm -f "/etc/harbor/ssl/${REGISTRY_FQDN}.crt"
+    incus exec "$REGISTRY_CONTAINER" -- rm -f /data/secret/cert/server.crt
     incus exec "$REGISTRY_CONTAINER" -- /usr/local/bin/harbor-cert-renew.sh
+fi
+
+# --- Repoint Harbor's own compose file to pull its images from `trusted`
+# instead of directly from goharbor's upstream, now that they've actually
+# been imported and promoted there. Until this runs, `trusted` was
+# populated but nothing consumed it — this is what closes the loop.
+# Harbor's very first bootstrap still has to pull from upstream directly
+# (this exact `trusted` project didn't exist yet at that point) — this
+# only ever runs afterward. Both steps below are idempotent, so re-running
+# this whole script (including for a future HARBOR_VERSION bump) is safe:
+# the new version's images get imported+promoted using the still-running
+# OLD Harbor's own registry, scanning and approving the images for its
+# own replacement, before Harbor itself ever touches them directly.
+log "importing and promoting harbor's own vendor images"
+./import-and-promote-vendor-images.sh harbor
+
+# Checked against the RUNNING containers' actual images, not the compose
+# file's text — confirmed live that these can disagree: a prior run can
+# rewrite the compose file (sed, below) and then fail before `docker
+# compose up -d` ever runs (e.g. the pull itself failing), leaving the
+# file saying "trusted" while the containers are still on the old images.
+# Grepping the file alone would then wrongly skip the repoint forever.
+# Requires ALL of harbor's own images to be running from trusted, not
+# just one — a partial match would otherwise let a half-finished repoint
+# look "done" and never get completed.
+HARBOR_IMAGE_COUNT="$(echo "$VENDOR_IMAGES" | grep -c '^harbor:')"
+RUNNING_FROM_TRUSTED="$(incus exec "$REGISTRY_CONTAINER" -- bash -c "cd /opt/harbor && docker compose ps --format '{{.Image}}' | grep -c '${REGISTRY_FQDN}/trusted/' || true")"
+log "checking whether harbor's containers are already running from trusted (${RUNNING_FROM_TRUSTED:-0}/${HARBOR_IMAGE_COUNT})"
+if [ "${RUNNING_FROM_TRUSTED:-0}" -eq "$HARBOR_IMAGE_COUNT" ]; then
+    log "harbor's containers already run from trusted, skipping repoint"
+else
+    log "repointing harbor's own compose file to pull from trusted"
+    PULL_TRUSTED_JSON="$(curl -s "${VAULT_URL}/v1/secret/data/registry/robot-pull-trusted" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
+    PULL_TRUSTED_NAME="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["name"])')"
+    PULL_TRUSTED_SECRET="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["secret"])')"
+
+    SED_ARGS=()
+    for entry in $VENDOR_IMAGES; do
+        entry_service="${entry%%:*}"
+        [ "$entry_service" = "harbor" ] || continue
+        rest="${entry#*:}"
+        image_name="${rest%%:*}"
+        upstream_ref="${rest#*:}"
+        tag="${upstream_ref##*:}"
+        SED_ARGS+=(-e "s|image: ${upstream_ref}|image: ${REGISTRY_FQDN}/trusted/${image_name}:${tag}|")
+    done
+    incus exec "$REGISTRY_CONTAINER" -- sed -i "${SED_ARGS[@]}" /opt/harbor/docker-compose.yml
+
+    log "logging in as pull-trusted and pulling the new images (while harbor's own registry is still up to serve them)"
+    incus exec "$REGISTRY_CONTAINER" -- docker logout "$REGISTRY_FQDN" >/dev/null 2>&1 || true
+    echo "$PULL_TRUSTED_SECRET" | incus exec "$REGISTRY_CONTAINER" -- docker login "$REGISTRY_FQDN" -u "$PULL_TRUSTED_NAME" --password-stdin
+    # Pull BEFORE recreating anything — confirmed the hard way that
+    # `docker compose down` first tears down Harbor's own registry/nginx
+    # (which are themselves two of the images being repointed), so there's
+    # nothing left running at registry.home.arap to serve the very pull
+    # this same command then tries to make. Pulling first, while the OLD
+    # stack is still up and self-serving, avoids that chicken-and-egg
+    # entirely — `docker compose up -d` then just recreates whatever
+    # changed using the already-local images, no re-pull needed.
+    incus exec "$REGISTRY_CONTAINER" -- bash -c 'cd /opt/harbor && docker compose pull'
+    incus exec "$REGISTRY_CONTAINER" -- bash -c 'cd /opt/harbor && docker compose up -d'
+
+    log "waiting for harbor API to come back up"
+    for _ in $(seq 1 30); do
+        code="$(incus exec "$REGISTRY_CONTAINER" -- curl -sk -o /dev/null -w '%{http_code}' \
+            -u "admin:${HARBOR_ADMIN_PASSWORD}" "https://${REGISTRY_FQDN}/api/v2.0/systeminfo" || true)"
+        [ "$code" = "200" ] && break
+        sleep 3
+    done
+fi
+
+# --- Trust the internal CA so harbor-core can verify OTHER Vault-PKI-
+# issued certs it calls out to (idp, for OIDC) — separate from harbor's
+# OWN cert, which Vault already issues directly (see the PKI section
+# above). Two distinct trust stores, confirmed live: updating the
+# REGISTRY LXC CONTAINER's own `update-ca-certificates` does nothing for
+# harbor-core specifically, since it's a nested docker container with its
+# own filesystem — Harbor's actual documented mechanism is
+# `common/config/shared/trust-certificates/`, bind-mounted into
+# harbor-core as `/harbor_cust_cert` and read at container start (not
+# live-reloaded, hence the restart below).
+log "ensuring harbor-core trusts the internal CA (for verifying idp's cert during OIDC)"
+# CA_CERT_PEM already fetched near the top of this script (host/registry
+# system trust store setup) — reused here, not re-fetched.
+# Compared as plain strings, not `diff <(...)` — process substitution's
+# /dev/fd/N path is meaningless across the incus exec boundary (it's a
+# descriptor in THIS process's namespace, not the container's), so that
+# comparison always "failed" and forced an unnecessary restart on every
+# single run — confirmed live.
+REMOTE_CA_CERT_PEM="$(incus exec "$REGISTRY_CONTAINER" -- cat /opt/harbor/common/config/shared/trust-certificates/home-arap-internal-ca.crt 2>/dev/null || true)"
+if [ "$REMOTE_CA_CERT_PEM" = "$CA_CERT_PEM" ]; then
+    log "harbor-core already trusts the internal CA, skipping"
+else
+    TMP_CA="$(mktemp)"
+    echo "$CA_CERT_PEM" > "$TMP_CA"
+    # mktemp defaults to 600 — world-unreadable, which harbor-core (running
+    # as its own non-root uid, not root, and not remapped by this bind
+    # mount) can't read regardless of who owns it. Confirmed live: this
+    # exact gap took Harbor down (harbor-core crash-looped on "Permission
+    # denied" reading this file) the first time this ran. 644 matches what
+    # a plain `cp`/editor would have produced instead.
+    chmod 644 "$TMP_CA"
+    incus file push "$TMP_CA" "$REGISTRY_CONTAINER/opt/harbor/common/config/shared/trust-certificates/home-arap-internal-ca.crt"
+    rm -f "$TMP_CA"
+    incus exec "$REGISTRY_CONTAINER" -- bash -c 'cd /opt/harbor && docker compose restart core'
+    log "waiting for harbor-core to come back up after the trust-store update"
+    for _ in $(seq 1 30); do
+        code="$(incus exec "$REGISTRY_CONTAINER" -- curl -sk -o /dev/null -w '%{http_code}' \
+            -u "admin:${HARBOR_ADMIN_PASSWORD}" "https://${REGISTRY_FQDN}/api/v2.0/systeminfo" || true)"
+        [ "$code" = "200" ] && break
+        sleep 3
+    done
+fi
+
+# --- SSO: wire Harbor's OIDC auth against Authentik, if the idp/20-
+# provision-oidc.sh step has already run (it may not have, on a NUC that
+# hasn't deployed idp yet — this is additive and skipped harmlessly if
+# the credential isn't there). Local admin login stays reachable as
+# break-glass even with auth_mode=oidc_auth — Harbor doesn't let you fully
+# disable it anyway, and it's worth keeping deliberately for a
+# single-admin homelab.
+HARBOR_OIDC_CODE="$(curl -s -o /dev/null -w '%{http_code}' "${VAULT_URL}/v1/secret/data/idp/harbor-oidc" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
+if [ "$HARBOR_OIDC_CODE" = "200" ]; then
+    # `|| true`-guarded: a transient non-JSON response (e.g. Harbor still
+    # settling right after the core restart above) would otherwise abort
+    # this whole script on an unhandled JSON parse error — confirmed live.
+    # An empty result here just means "treat as not yet wired", which
+    # re-applies the same config again — harmless either way.
+    CURRENT_AUTH_MODE="$(incus exec "$REGISTRY_CONTAINER" -- curl -sk -u "admin:${HARBOR_ADMIN_PASSWORD}" \
+        "https://${REGISTRY_FQDN}/api/v2.0/configurations" \
+        | python3 -c 'import json,sys
+try:
+    print(json.load(sys.stdin)["auth_mode"]["value"])
+except Exception:
+    print("")' 2>/dev/null || true)"
+    if [ "$CURRENT_AUTH_MODE" = "oidc_auth" ]; then
+        log "harbor's auth_mode is already oidc_auth, skipping SSO wiring"
+    else
+        log "wiring harbor's SSO against authentik (idp.${DOMAIN})"
+        OIDC_JSON="$(curl -s "${VAULT_URL}/v1/secret/data/idp/harbor-oidc" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
+        OIDC_CLIENT_ID="$(echo "$OIDC_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["client_id"])')"
+        OIDC_CLIENT_SECRET="$(echo "$OIDC_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["client_secret"])')"
+        OIDC_CONFIG_JSON="$(python3 -c "
+import json
+print(json.dumps({
+    'auth_mode': 'oidc_auth',
+    'oidc_name': 'authentik',
+    # NOT ':9443' — confirmed live this breaks the actual login button:
+    # Authentik echoes back whatever host:port THIS discovery request
+    # used into every URL it returns (issuer, authorization_endpoint),
+    # and Harbor hands the BROWSER that exact authorization_endpoint to
+    # redirect to. Port 9443 was never exposed to the LAN (only ingress's
+    # 443 is), so a browser sent there can't complete the login at all.
+    # idp/10-install.sh gives idp its own port-443 listener specifically
+    # so this port-less form reaches it correctly from inside the zone
+    # too, echoing back something the browser can also reach.
+    'oidc_endpoint': 'https://idp.${DOMAIN}/application/o/harbor/',
+    'oidc_client_id': '${OIDC_CLIENT_ID}',
+    'oidc_client_secret': '${OIDC_CLIENT_SECRET}',
+    'oidc_scope': 'openid,profile,email',
+    # Verified: harbor-core now trusts the internal CA (see the
+    # trust-certificates step above), confirmed via Harbor's own
+    # /system/oidc/ping test returning 200 with verify_cert=true.
+    'oidc_verify_cert': True,
+    'oidc_auto_onboard': True,
+    'oidc_user_claim': 'email',
+}))
+")"
+        incus exec "$REGISTRY_CONTAINER" -- curl -sk -f -u "admin:${HARBOR_ADMIN_PASSWORD}" \
+            -X PUT "https://${REGISTRY_FQDN}/api/v2.0/configurations" \
+            -H 'Content-Type: application/json' -d "$OIDC_CONFIG_JSON"
+        log "harbor's SSO is now wired to authentik — local admin login still works as break-glass"
+    fi
+
+    # Auto-redirect straight to Authentik when there's no existing Harbor
+    # session, skipping the "choose your login method" screen entirely —
+    # only added while SSO is actually wired (this whole block only runs
+    # when HARBOR_OIDC_CODE=200 above). Harbor has no native "OIDC-only,
+    # hide local login" setting, so this is a small addition to Harbor's
+    # OWN nginx config via its documented extension point
+    # (/etc/nginx/conf.d/harbor.https.*.conf, already included by
+    # nginx.conf) rather than standing up a new sidecar container.
+    HARBOR_SSO_REDIRECT_CONF="$(mktemp)"
+    cat > "$HARBOR_SSO_REDIRECT_CONF" <<'EOF'
+# Exact match, not a prefix: "=" always wins over the plain "location /"
+# prefix match below it regardless of declaration order, so this only
+# ever affects the literal SPA root — every other location (/api/, /c/,
+# /v2/, /service/) stays completely untouched, meaning this can never
+# interfere with docker push/pull, Harbor's REST API, or the OIDC
+# callback route itself. No redirect loop: after a successful login,
+# Harbor's own /c/oidc/callback sets this "sid" cookie itself and sends
+# the browser back to this same "/", which then has the cookie and
+# passes straight through to the real SPA below.
+#
+# Checking cookie PRESENCE (`$cookie_sid = ""`) instead of validity was
+# the first version of this and it was a real bug, confirmed live: any
+# leftover "sid" cookie — expired, from a previous login, whatever —
+# counts as "present" even though Harbor itself rejects it, so the
+# redirect never fired and the user just saw Harbor's own login screen
+# again instead of bouncing to Authentik. Fixed with auth_request against
+# Harbor's own /api/v2.0/users/current (the same "am I logged in" check
+# Harbor's own SPA uses) — 200 means the session is actually still good,
+# anything else (401 for missing/expired/garbage cookies) means it isn't.
+location = /_sso_session_check {
+    internal;
+    proxy_pass http://core/api/v2.0/users/current;
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
+}
+
+location = / {
+    auth_request /_sso_session_check;
+    error_page 401 = @sso_redirect;
+    proxy_pass http://portal/;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $x_forwarded_proto;
+    proxy_cookie_path / "/; HttpOnly; Secure";
+    proxy_buffering off;
+    proxy_request_buffering off;
+}
+
+location @sso_redirect {
+    # $http_host, not a bare path: confirmed live that `return 302
+    # /c/oidc/login` gets auto-completed by nginx into an ABSOLUTE URL
+    # using ITS OWN internal $server_port (8443, what nginx listens on
+    # *inside* this container) rather than whatever external port the
+    # browser actually connected on — the exact same class of bug as
+    # every other hardcoded-port issue found this session. $http_host is
+    # the original Host header the browser sent (no port, since it
+    # connected on plain 443 through ingress's SNI passthrough), and is
+    # the same variable every other proxy_set_header in this file
+    # already uses correctly.
+    return 302 https://$http_host/c/oidc/login;
+}
+EOF
+    REMOTE_SSO_REDIRECT_CONF="$(incus exec "$REGISTRY_CONTAINER" -- cat /opt/harbor/common/config/nginx/conf.d/harbor.https.sso-redirect.conf 2>/dev/null || true)"
+    if [ "$REMOTE_SSO_REDIRECT_CONF" = "$(cat "$HARBOR_SSO_REDIRECT_CONF")" ]; then
+        log "harbor's auto-redirect-to-SSO nginx rule already in place, skipping"
+    else
+        # mktemp defaults to 600 — confirmed live (again) that this leaves
+        # a root-owned, world-unreadable file once pushed into the
+        # container, which nginx (running as a non-root user inside its
+        # own docker container) then can't even open, let alone reload
+        # with. Same class of bug as harbor-core's own CA-trust file
+        # earlier — chmod 644 before every push into a container fixes it.
+        chmod 644 "$HARBOR_SSO_REDIRECT_CONF"
+        incus file push "$HARBOR_SSO_REDIRECT_CONF" "$REGISTRY_CONTAINER/opt/harbor/common/config/nginx/conf.d/harbor.https.sso-redirect.conf"
+        incus exec "$REGISTRY_CONTAINER" -- docker exec nginx nginx -s reload
+        log "harbor now auto-redirects to authentik on '/' when there's no existing session"
+    fi
+    rm -f "$HARBOR_SSO_REDIRECT_CONF"
+else
+    log "no harbor-oidc credential in vault yet (idp/20-provision-oidc.sh hasn't run) — skipping SSO wiring"
 fi
 
 log "done. Harbor UI: https://${REGISTRY_FQDN} — admin password in /root/harbor-admin-password inside '$REGISTRY_CONTAINER' (600, root-only, never committed)"
 log "robot credentials (push-quarantine, promote, pull-trusted) are in Vault at secret/data/registry/robot-<name> — never on disk here"
 log "harbor's TLS cert is now PKI-issued (${VAULT_PKI_LEAF_TTL} TTL), auto-renewed by harbor-cert-renew.timer"
+log "harbor's own stack now pulls its images from its own trusted project, not goharbor/* directly"

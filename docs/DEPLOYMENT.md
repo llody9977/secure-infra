@@ -19,8 +19,7 @@ host, a VM, whatever `config/` currently points at (see
 - A single Harbor registry (`registry`, with Trivy scanning) in
   `cicd-trusted`, split into two projects rather than two separate Harbor
   instances: `quarantine` (mutable — where freshly-built images land
-  first) and `trusted` (immutable-tag rule, "prevent vulnerable images
-  from running" enabled). Presence in `trusted` means approved — nothing
+  first) and `trusted` (immutable-tag rule). Presence in `trusted` means approved — nothing
   is ever pushed there directly, only copied in by the promotion pipeline
   after scanning/enrichment/risk-evaluation clears it. Three Harbor robot
   accounts, each scoped to exactly one capability (push-quarantine,
@@ -864,8 +863,10 @@ AI_REVIEW_PROVIDER=anthropic ANTHROPIC_API_KEY=... ./scanning/40-ai-review.sh   
 ## Note on the local LLM
 
 `scripts/services/llm/` (Ollama, pinned release + checksum) runs in its
-own `mgmt`-zone container, exposed through `ingress` the same way as
-every other service and reachable internally on `mgmt:11434`. Chosen
+own `mgmt`-zone container. Ollama itself has no TLS support and is bound
+to loopback only (`127.0.0.1:11434`); every other zone reaches it through
+an nginx sidecar terminating TLS on `mgmt:11435` instead (see "Note on
+TLS hardening" below for why). Chosen
 specifically to answer the reason Incus/LXD was picked over KVM/Proxmox
 at the very start of this project — leave enough of the NUC's own
 resources unclaimed to run something like this later, rather than a full
@@ -913,7 +914,8 @@ should stay fast regardless of the underlying per-token ceiling.
 ```bash
 # verify Ollama is healthy and the model responds
 incus exec llm -- env OLLAMA_HOST=127.0.0.1:11434 ollama list
-curl -s http://<llm-address>:11434/api/generate \
+# from another container/the host — through the TLS sidecar, not Ollama directly:
+curl -sk https://<llm-address>:11435/api/generate \
     -d '{"model": "qwen2.5:7b", "prompt": "reply with exactly: ready", "stream": false}'
 ```
 
@@ -1257,17 +1259,24 @@ n8n" above):
    `quarantine`. The rejection reason already lives in DefectDojo from
    stage 2.
 
-Harbor's project-level **"prevent vulnerable images from running"** is
-also enabled on `trusted` (severity: critical) as a defense-in-depth
-backstop, in case anything is ever copied in outside this pipeline.
-**Observed during testing**: this gate is Harbor's own native Trivy scan
-against a blunt CVSS-severity threshold, entirely independent of this
-pipeline's own EPSS/KEV-aware evaluation — an image `30-evaluate-
-promotion.py` approves can still get a `412 Precondition Failed` on
-`docker pull` if Harbor's own scanner separately flags a Critical CVE
-(confirmed with a real alpine-based test image). This is intentional
-defense-in-depth, not a bug, but it means the two gates can disagree —
-"promoted" and "actually pullable" aren't quite the same guarantee.
+Harbor's project-level **"prevent vulnerable images from running"** was
+tried on `trusted` as a defense-in-depth backstop, then deliberately
+turned back off. **Confirmed live, not just in theory**: this gate is
+Harbor's own native Trivy scan against a blunt CVSS-severity threshold
+(any Critical present = blocked), entirely independent of this
+pipeline's own EPSS/KEV-aware evaluation, and it conflicts with that
+evaluation rather than backstopping it — retrofitting the vendor-images
+pipeline (below) onto Harbor's own base images hit real, immediate
+`412 Precondition Failed` pulls on images `30-evaluate-promotion.py` had
+already correctly promoted (e.g. `registry-photon`, carrying 2 Critical
+CVEs that aren't KEV-listed or high-EPSS), because Harbor's own scanner
+found *some* Critical CVE and blocked regardless. Since nearly every real
+base image carries at least one unpatched-but-unexploited Critical, this
+setting would make `trusted` nearly unusable in practice — it doesn't add
+a meaningful second layer, it just fights the first one. `10-install.sh`
+now actively forces `prevent_vul` to `false` on every run (not merely
+skips enabling it), since a prior run of this same repo had already
+turned it on.
 
 Also confirmed directly against the live deployment: `pull-trusted`'s
 credentials authenticate successfully and can reach `trusted` (subject to
@@ -1353,10 +1362,477 @@ entire stack will always pull `goharbor/*` directly from upstream — no
 mechanism changes that. What this changes is everything *after* that
 first bootstrap.
 
-Retrofitting Harbor's own upgrade path and DefectDojo's build-then-deploy
-flow to actually pull from `trusted` going forward — so this stops being
-just an importer and starts being how these services actually get their
-images — is tracked as follow-on work, not yet done as of this note.
+**Harbor's own upgrade path is now retrofitted and done**: `10-install.sh`
+imports+promotes every image in `config/vendor_images.env` under
+`harbor:` before ever touching the running stack, then rewrites
+`/opt/harbor/docker-compose.yml` to reference `registry.home.arap/trusted/*`
+instead of `goharbor/*` directly, logs in as `pull-trusted`, and cycles
+the stack onto the new images — confirmed live, including the one-time
+backfill of the already-running v2.15.2 (all 10 images promoted, compose
+repointed, all containers healthy afterward).
+
+**A second real bug found doing this retrofit, not just the prevent_vul
+one above**: `docker compose down && up` (the naive way to cycle onto new
+images) tears down Harbor's own `registry`/`nginx` containers — which are
+themselves two of the images being repointed — before the `up` step ever
+tries to pull the replacements from that now-dead registry, so it fails
+with "connection refused" on every run. Fixed by pulling first (`docker
+compose pull`, while the OLD stack is still up and self-serving) and only
+then `docker compose up -d` to recreate what changed, no explicit `down`
+needed. The upgrade-path idempotency check itself also had to change to
+match: it must compare against the *running containers'* actual images,
+not just grep the compose file's text for `trusted/`, since a prior
+failed attempt can leave the file already rewritten while the containers
+are still on the old images — checking the file alone would then wrongly
+skip the repoint forever.
+
+**DefectDojo's build-then-deploy flow retrofit is also done**: its own
+`10-install.sh` now imports+promotes its sidecars (postgres, valkey — via
+the same `import-and-promote-vendor-images.sh` Harbor uses) and its own
+built images (django, nginx — via new `import-local-image.sh`/`import-
+and-promote-local-image.sh`, since these are built locally on the
+`defectdojo` container rather than pulled from a real upstream), then
+repoints its compose file the same way. One real architectural
+difference from Harbor found doing this: **`defectdojo` (mgmt zone)
+cannot reach `registry.home.arap:443` at all** — confirmed live
+("context deadline exceeded") — `cicd-trusted`'s ACL only allows the
+`ingress` zone in on 443 (see `ingress/10-install.sh`), the same reason
+`26-scan-quarantine-image.sh` already runs `trivy image` from inside the
+`registry` container rather than from wherever an image logically
+"belongs". So both directions (push built images in, pull trusted images
+back down) move over `incus file` (`docker save`/`load`), never the
+network — `export-trusted-image.sh` handles the pull side, landing each
+image on `defectdojo` already tagged as the exact ref its repointed
+compose file expects, so `docker compose pull` is skipped entirely
+(compose's default pull_policy is "missing" — it just uses what's
+already local).
+
+A second real bug surfaced here, not just the mgmt→cicd-trusted ACL
+gap: `promote-image.sh`/`reject-image.sh` resolved their AppRole
+role_id/secret_id files via plain `$HOME`, which is `/root` under `sudo`
+(this retrofit's own `sudo ./10-install.sh` invocation) — but those files
+live under the deploying user's real home, not root's. Fixed both scripts
+to resolve `${SUDO_USER:-$USER}`'s home via `getent`, matching
+`registry/10-install.sh`'s own DEPLOY_USER/DEPLOY_HOME pattern, so the
+scripts work correctly whether invoked directly or under `sudo`.
+
+## Note on a silent Harbor TLS cert bug (found during Authentik/OIDC work)
+
+Harbor's externally-served TLS certificate had been self-signed the
+**entire time** since Phase B's original PKI cert-swap, despite
+`harbor-cert-renew.sh` reporting success on every run — the renewal
+script had been writing a genuinely valid Vault-PKI-issued cert to
+`/etc/harbor/ssl/registry.${DOMAIN}.crt`, a path that is **only ever read
+once**, by Harbor's own `./install.sh` at first-time bootstrap (it copies
+`harbor.yml`'s referenced cert into `/data/secret/cert/` at that point and
+never looks at `/etc/harbor/ssl` again). The `proxy` (nginx) service — the
+one actually terminating external TLS on port 443 — reads
+`/data/secret/cert/server.{crt,key}` directly, for the life of the
+deployment, and that file had been sitting untouched since the very first
+bootstrap's self-signed cert. Every "harbor's cert is already PKI-issued,
+skipping" log line this whole time was checking the right THING (issuer)
+at the wrong FILE.
+
+Found while wiring Harbor's OIDC `verify_cert: true` (this note's sibling
+section below) — flipping that setting made curl's TLS handshake with
+Harbor itself the actual test that finally surfaced the mismatch. Two
+more real bugs surfaced fixing this, both corrected in the same pass:
+
+- **A permission bug that took Harbor down**: the CA-trust cert pushed
+  into harbor-core's own trust store (`/harbor_cust_cert`) was written via
+  `mktemp` without loosening its default `600` permissions — root-owned,
+  unreadable by harbor-core's own non-root container user regardless of
+  who owns it. harbor-core crash-looped on "Permission denied" reading
+  it, taking Harbor's API down until fixed (recovered by `chmod 644` +
+  restarting core; a safety snapshot — `pre-harbor-cert-path-fix` — was
+  taken beforehand, per this repo's own established practice before
+  risky container-level changes).
+- **A broken idempotency check that caused an unrelated, unnecessary
+  restart**: that same CA-trust step compared `diff <(echo "$CA_PEM")
+  remote-file` across the `incus exec` boundary — process substitution's
+  `/dev/fd/N` path is meaningless inside the container's own namespace,
+  so the comparison always "failed," forcing a restart on every single
+  run regardless of whether anything had actually changed. Fixed by
+  comparing the two strings directly in bash instead of shelling out to
+  `diff` at all.
+
+`registry/10-install.sh` now issues Harbor's cert to the correct file
+(`/data/secret/cert/server.{crt,key}`, with the ownership — uid/gid
+10000 — that file already had), restarts the correct service (`proxy`,
+not `core`, not the whole stack), and checks issuance against that same
+real file. Confirmed live end-to-end after the fix: `openssl s_client`
+against `registry.home.arap:443` now shows `issuer=CN=home.arap Internal
+CA` with the expected 30-day TTL, Harbor's own `/system/oidc/ping` test
+passes with `verify_cert: true`, and the LAN path through ingress still
+returns `200`.
+
+## Note on Authentik (IdP) and SSO
+
+Deployed via Authentik's own documented docker-compose method
+(server/worker/postgresql/redis) in `mgmt` at `idp.${DOMAIN}:9443`,
+fronted by ingress the same SNI-passthrough way as every other service.
+Two real bugs found standing it up, both fixed in `idp/10-install.sh`:
+
+- **postgres:18's image fatally rejects the classic
+  `/var/lib/postgresql/data` mount** unless `PGDATA` is set explicitly to
+  match it (otherwise it treats an already-populated volume there as a
+  stray leftover from the pre-18 default layout and refuses to start —
+  confirmed live, container stuck in a restart loop). DefectDojo's own
+  postgres service already set this; Authentik's compose (written fresh
+  here, not vendored) initially didn't.
+- **Authentik's default self-signed cert has SAN `*`**, which curl -k
+  happily ignores but Go's stdlib TLS client (what Vault's own oidc auth
+  backend uses) rejects outright for hostname verification
+  ("certificate is valid for *, not idp.home.arap") — this is what
+  actually blocked Vault's SSO wiring until fixed, not a hypothetical.
+  Fixed with the same Vault-PKI treatment every other service gets
+  (`idp/10-install.sh`'s PKI section), except the cert isn't read from a
+  disk file — Authentik's web listener binds whatever's set as the
+  default Brand's `web_certificate` (an API-managed object,
+  `crypto/certificatekeypairs`), and confirmed live that neither a PATCH
+  to that field nor a plain `docker compose up -d` actually swaps the
+  served cert — only an explicit `docker compose restart server worker`
+  does, since Authentik only reads that binding at process start.
+
+OIDC providers for Harbor, DefectDojo, and Vault are provisioned via
+`idp/20-provision-oidc.sh` (direct API calls against Authentik, same
+reasoning as every other integration in this repo — not blueprints, which
+apply asynchronously). Wiring into each app is real API calls, not just
+provisioning:
+
+- **Harbor**: wired (`registry/10-install.sh`), confirmed via Harbor's
+  own `/api/v2.0/system/oidc/ping` connectivity test, `oidc_verify_cert:
+  true`. Getting to `true` needed its own real CA-trust fix, not just
+  flipping the flag: harbor-core is a **nested docker container with its
+  own filesystem**, separate from the `registry` LXC container it runs
+  inside — updating the LXC's own `update-ca-certificates` does nothing
+  for harbor-core specifically (confirmed live: the ping test still
+  failed with "failed to verify connection" after that alone). Harbor's
+  actual documented mechanism is `common/config/shared/trust-
+  certificates/`, bind-mounted into harbor-core as `/harbor_cust_cert`
+  and read at container start (not live-reloaded — needs a `docker
+  compose restart core` to pick up a newly-added cert). `registry/
+  10-install.sh` now fetches the CA from Vault's public `pki/ca/pem`
+  endpoint and drops it there idempotently before wiring OIDC.
+- **Vault**: wired (`vault/10-install.sh`), confirmed by generating a
+  real `auth/oidc/oidc/auth_url` and getting back a correctly-formed
+  authorization URL pointing at Authentik with the right client_id and
+  PKCE parameters — about as close to an end-to-end proof as this
+  environment allows without an interactive browser login.
+
+**A real bug found actually clicking the login button, not caught by any
+API-level test above**: every `oidc_endpoint`/`oidc_discovery_url` in
+this repo originally pointed at `idp.${DOMAIN}:9443` — the only port
+reachable from *inside* the zones (mgmt-acl's exception). Authentik
+builds every URL it returns (`issuer`, `authorization_endpoint`, ...) by
+echoing back whatever host:port the *request that asked* arrived on —
+confirmed live, and there's no fixed "canonical external hostname"
+setting to override this (`AUTHENTIK_HOST` does nothing for it). So
+Harbor/Vault's own server-side discovery fetch on `:9443` got back a
+discovery document whose `authorization_endpoint` *also* said `:9443` —
+and Harbor/Vault then redirect the **browser** to that exact URL. Port
+9443 was never exposed to the LAN (only ingress's 443 is, via the same
+SNI passthrough every other service uses), so the browser simply
+couldn't complete the redirect — this is what broke Harbor's actual
+login button even though every API-level check above had already passed.
+
+Fixed by giving `idp` its own port-443 listener (`idp/10-install.sh`
+maps `443:9443` on the server container, alongside the existing
+`9443:9443` — same pattern Harbor/Vault/n8n's own internal listen ports
+already use: the *same* port intra-zone traffic uses is what ingress
+also forwards LAN clients to). A new mgmt-acl rule
+(`incus/20-create-networks.sh`) opens that port the same way 9443 was.
+Every `oidc_endpoint`/`oidc_discovery_url`/`allowed_redirect_uris`
+(`registry/10-install.sh`, `vault/10-install.sh`, `idp/20-provision-
+oidc.sh`'s registered redirect URIs) now uses the plain, port-less form
+— so the server-side discovery call and the browser's own redirect echo
+back the *identical* host:port, and both sides can actually reach it.
+Confirmed end-to-end: `curl --resolve idp.${DOMAIN}:443:<LAN IP>
+https://idp.${DOMAIN}/application/o/authorize/?...` returns Authentik's
+own rendered login page through the exact same LAN path a real browser
+uses, and Vault's real `auth_url` now shows a port-less
+`authorization_endpoint`.
+
+- **DefectDojo: not wired, and can't be with this build.** The original
+  plan assumed `DD_SOCIAL_AUTH_OIDC_*` settings (python-social-auth) would
+  exist, based on older public DefectDojo documentation. Confirmed by
+  directly grepping the actual cloned source at this pinned version
+  (3.1.305): `settings.dist.py`, `requirements.txt`, and
+  `INSTALLED_APPS` contain **zero** references to social-auth, SAML, or
+  OIDC of any kind — this Community Edition build has no SSO mechanism
+  built in at all. Not a bug in this repo's config; a real gap in the
+  upstream artifact. DefectDojo stays on local username/password auth
+  only, break-glass admin unaffected.
+
+n8n's forward-auth via Authentik's outpost is unchanged from the original
+plan — separable, deliberately not started here since it requires
+`ingress/10-install.sh` to stop treating `n8n.${DOMAIN}` as pure L4
+passthrough for that one hostname specifically, a real change to
+ingress's core architecture that's worth confirming before touching.
+
+**Two more real bugs, only found by actually logging in through a real
+browser** — every API-level check above (discovery fetch, Harbor's own
+`/system/oidc/ping`, generating a real Vault `auth_url`) passed cleanly
+and none of them caught either of these:
+
+- **Every OAuth2Provider silently allowed zero grant types.** Confirmed
+  live in Authentik's own server log: `Invalid grant_type for provider` /
+  `The request is otherwise malformed`, for Harbor, Vault, and
+  DefectDojo's providers alike. The API accepts a provider-creation
+  payload that omits `grant_types` without complaint, silently defaulting
+  to `grant_types: []` — allows *nothing*, including the standard
+  `authorization_code` flow every one of these integrations needs.
+  `idp/20-provision-oidc.sh` now sets `grant_types: ['authorization_code',
+  'refresh_token']` explicitly; the three already-created providers were
+  patched live to match.
+- **Vault's role was missing `oidc_scopes`.** `user_claim="email"` was
+  set correctly from the start, but without `oidc_scopes="email,profile"`
+  Vault only ever requests the bare `openid` scope, so Authentik's ID
+  token never actually carried an `email` claim to check against — Vault
+  rejected the very first real login with `claim "email" not found in
+  token`. Fixed in `vault/10-install.sh`.
+
+Both confirmed fixed via an actual Chrome session (not curl): Harbor's
+"Login via OIDC Provider" button and Vault's OIDC method both now
+complete end-to-end, land on real authenticated pages (Harbor's Projects
+list showing `quarantine`/`trusted`, Vault's Dashboard), and a **second**
+login attempt with an already-live Authentik session skips the
+credential prompt entirely — the actual SSO behavior being asked for,
+not just a working redirect. One more thing this surfaced: Harbor's
+`oidc_auto_onboard` creates a **non-admin** user on first OIDC login —
+granted `sysadmin_flag` via the API afterward, and confirmed it only
+takes effect on a fresh login (an already-open session keeps whatever
+permissions it had at login time, not a live-refreshed set).
+
+Initially, no separate "custom SSO login page" seemed needed: Harbor and
+Vault (and Authentik itself) each already show the same kind of page by
+default — a normal username/password form alongside the SSO option, on
+one screen. What was actually asked for afterward was narrower and more
+specific: skip that choice screen entirely and go straight to Authentik
+whenever there's no existing session, falling back to each app's normal
+page only on failure. That's the auto-redirect work below — it
+supersedes this paragraph.
+
+## Note on the Harbor/Vault SSO auto-redirect
+
+Two different mechanisms, chosen per app because their session models
+are genuinely different — not one shared "portal" module (that idea was
+considered and deliberately dropped: the actual ask, once narrowed down,
+was just "redirect if not logged in," not a common embedding page).
+
+- **Harbor** (`registry/10-install.sh`, inside Harbor's own nginx via the
+  documented `/etc/nginx/conf.d/harbor.https.*.conf` extension point):
+  Harbor's session is a real server-visible cookie (`sid`, HttpOnly,
+  Secure), so the redirect is *conditional* on an actually-valid session,
+  not just a present cookie. The first version checked `$cookie_sid =
+  ""` directly — plausible, and it passed every curl test at the time
+  (fresh container, no cookie at all) — but it was a real bug, only
+  surfaced once the user actually tried it in their own browser: any
+  *leftover* `sid` cookie (expired, from an earlier login, anything)
+  still counts as "present" even though Harbor itself rejects it, so the
+  redirect never fired and the user just saw Harbor's normal login
+  screen again instead of bouncing to Authentik. Confirmed the exact
+  mechanism live: a deliberately garbage `sid` cookie got a `200` from
+  the naive check (proxied straight through) while Harbor's own
+  `/api/v2.0/users/current` correctly returned `401` for that same
+  cookie — the check was asking the wrong question. Fixed with nginx's
+  `auth_request` module (already compiled into Harbor's nginx image)
+  calling that same `/api/v2.0/users/current` endpoint — the identical
+  "am I really logged in" check Harbor's own SPA uses — and only
+  treating a `200` as "has a session"; anything else (401 for
+  missing/expired/garbage cookies) redirects to `/c/oidc/login` via
+  `error_page 401 = @sso_redirect`. Re-verified with the same garbage
+  cookie afterward: now correctly redirects, and the redirect chain still
+  reaches Authentik's real login page end to end.
+- **Vault** (`vault/10-install.sh`, a standalone nginx sidecar, not a
+  Harbor-style same-process extension): Vault's web UI keeps its auth
+  token in the browser's own `localStorage` and sends it as a header —
+  there is no cookie or any other server-visible signal nginx could check
+  on first page load. So this redirects *unconditionally* on every visit
+  to `/`: a static page calls Vault's own `auth/oidc/oidc/auth_url` API,
+  reads back the dynamic PKCE/state URL, and sends the browser there. In
+  practice this is invisible whenever Authentik's own (cookie-based)
+  session is still warm — the whole round trip completes silently with
+  no credential prompt, confirmed live. On any failure it falls back to
+  Vault's normal UI. Needs an actual nginx in front (unlike Harbor)
+  because reading that dynamic auth_url response is something a bare
+  static redirect can't do.
+
+  The sidecar's own port took two tries to get right. It first went on
+  8201, which collides with Vault's own Raft/cluster port
+  (`cluster_addr` in `vault.hcl`) — even in this single-node deployment
+  with no real peers, Vault still binds it, confirmed live via
+  `bind() to 0.0.0.0:8201 failed (98: Address already in use)` in
+  nginx's error log and `ss -tlnp` showing the port owned by the `vault`
+  process itself. Moved to 8202 (`vault/10-install.sh`,
+  `incus/20-create-networks.sh`'s new ACL rule,
+  `ingress/10-install.sh`'s vault upstream mapping) — every non-browser
+  Vault consumer (AppRole logins, PKI issuance, every host-side script in
+  this repo) keeps talking to vault:8200 directly, completely unaffected;
+  only what a LAN *browser* gets routed to changes. One more bug
+  surfaced fixing the first one: a blanket find-and-replace of `8201` ->
+  `8202` across the affected files also silently rewrote Vault's own
+  genuine `cluster_addr` line — cosmetic only (Vault always binds its
+  actual cluster port at listener-port+1 regardless of what
+  `cluster_addr` claims, confirmed live it stayed on 8201 the whole
+  time), but left the config lying about its own bind port. Reverted that
+  one line back to `:8201`, the honest value.
+
+  A third bug, this one a real config-corruption incident: the
+  `tls_min_version` addition below was first written into `vault.hcl`
+  via an **unquoted** heredoc (`<<EOF`, not `<<'EOF'`) whose surrounding
+  comment happened to contain backticks (`` `ss -tlnp` ``) — bash treats
+  backticks inside an unquoted heredoc as a live command substitution, so
+  it actually *executed* `ss -tlnp` and spliced its real output into the
+  middle of the HCL file, breaking the parser (`error loading
+  configuration ... expected: IDENT | STRING | ASSIGN | LBRACE got:
+  NUMBER`) and crash-looping the whole service. Fixed by removing the
+  backticks from the comment text; worth remembering generally in this
+  codebase, since several other heredocs here interpolate
+  `${VAULT_ADDRESS}`-style variables and can't switch to a quoted
+  delimiter to sidestep the class of bug entirely.
+
+Both directions were verified the same way before being trusted: in the
+target container directly, over the real LAN path via
+`curl --resolve <fqdn>:443:<LAN IP>` (proving the actual SNI-routed
+ingress path works, not just loopback), and — for Vault — confirmed
+working by the user in a real Chrome session. Harbor's equivalent Chrome
+check is blocked by this environment's own sandboxed browser pane having
+no route to the LAN at all (a plain IP navigate times out) — a tooling
+limitation, not a sign of a problem, since the same redirect chain was
+independently confirmed correct via curl down to Authentik's actual
+rendered login page.
+
+## Note on TLS hardening (TLS 1.2+ everywhere)
+
+Audited every TLS termination point this repo controls for two things:
+no plaintext HTTP reachable across a zone boundary, and an explicit
+TLS 1.2+ floor (not just an assumed-safe default).
+
+- **Harbor's nginx and DefectDojo's nginx** already explicitly set
+  `ssl_protocols TLSv1.2 TLSv1.3;` in their own shipped configs —
+  confirmed by reading the live config inside each container directly,
+  no change needed.
+- **Vault's own listener** (`vault.hcl`) had no explicit floor — Vault's
+  built-in default is already TLS 1.2, but implicit-by-default isn't the
+  same as guaranteed, so `tls_min_version = "tls12"` is now set
+  explicitly in the `listener "tcp"` block.
+- **Vault's SSO-redirect sidecar and the new LLM sidecar** (both new
+  nginx configs written this round) set `ssl_protocols TLSv1.2 TLSv1.3;`
+  explicitly from the start.
+- **n8n (Node.js) and Authentik (Go)** have no config knob exposed for
+  this at all — both rely on their runtime's own secure-by-default
+  minimum (confirmed live: n8n's container runs Node v22.22.1, whose
+  `tls` module has defaulted to TLS 1.2 minimum since Node 12; Authentik
+  2026.5.6 is recent enough that its underlying Go runtime's default
+  (TLS 1.2 minimum since Go 1.18) applies). Documented here rather than
+  silently assumed, since there's genuinely nothing to configure.
+- **A real gap found, not assumed away: the local LLM (Ollama) had no
+  TLS at all.** Ollama itself doesn't support TLS termination, full
+  stop, and its API (port 11434) was bound to `0.0.0.0` and reachable
+  from every zone via the existing mgmt-acl rule — plain HTTP, in the
+  clear, across a zone boundary. Fixed in `llm/10-install.sh`: Ollama is
+  now bound to `127.0.0.1:11434` (loopback only), and a new nginx
+  sidecar terminates TLS on port 11435 (self-signed cert, same bootstrap
+  convention as DefectDojo/idp's own certs; `ssl_protocols TLSv1.2
+  TLSv1.3;` explicit) and proxies through to it. Every consumer updated
+  to match: `incus/20-create-networks.sh`'s ACL rule now opens 11435
+  instead of 11434, and `scanning/40-ai-review.sh` /
+  `ai_review_provider.py` now call `https://<llm>:11435` (with
+  certificate verification intentionally skipped for this one self-signed
+  cert — mgmt-zone-internal traffic only, no real MITM exposure, same
+  documented exception class already used for DefectDojo/idp's own
+  bootstrap certs elsewhere in this repo). Confirmed end-to-end: Ollama's
+  plaintext port is no longer reachable cross-zone at all
+  (`curl` from another container times out), the new HTTPS port is, and
+  a real `/api/chat` call through the sidecar — the exact code path
+  `ai_review_provider.py` uses — returns 200.
+- **Ingress itself** does pure L4 TCP passthrough (`ssl_preread`,
+  no TLS termination) for every SNI-routed hostname, so there is no
+  separate ingress-level TLS config to harden — whatever version each
+  backend above negotiates is exactly what the browser gets, unchanged
+  end to end.
+
+**Task #49 (root CA distribution / drop -k), completed with a deliberately
+bounded scope**: every `curl -sk`/`VAULT_SKIP_VERIFY` call site was
+surveyed (~56 total, across `registry/`, `vault/`, `n8n/`), but only the
+ones that verify **Vault's** identity specifically were converted to real
+verification — `lib.sh`'s new `trust_internal_ca <container-or-"">`
+installs the CA into the deploying host's own trust store and/or a
+given container's, and both `registry/10-install.sh` and
+`n8n/10-install.sh` call it once early, then use plain `curl -s` (no
+`-k`) for every subsequent call to `VAULT_URL`, host-side or from inside
+that container. Harbor's, idp's, and DefectDojo's own **self-referential**
+API calls deliberately keep `-k` — see the comment where each first
+appears: those run during that service's own bootstrap, where the same
+code path executes with a self-signed cert on a fresh install and a
+PKI-issued one on every later idempotent re-run, and there's no real
+MITM exposure to defend against for a container calling its own
+externally-facing hostname resolved to itself. Vault's own loopback
+health checks (127.0.0.1) also correctly stay `-k` — hostname
+verification can't meaningfully apply there regardless.
+
+A real bug surfaced doing this, not just Harbor's own cert-path issue
+above: **every host-side script was connecting to Vault by raw IP**
+(`resolve_host_ip vault`, not the hostname) — because the NUC host
+itself has no DNS resolution for `*.${DOMAIN}` at all (confirmed live:
+`getent hosts vault.${DOMAIN}` fails on the host, only containers
+resolve it via `dns01`). Vault's cert only had a DNS SAN, so curl
+correctly refused every one of those connections once `-k` was dropped
+("no alternative certificate subject name matches target ipv4 address").
+Fixed by adding `allow_ip_sans=true` to the `vault-listener` PKI role and
+passing `ip_sans="${VAULT_ADDRESS}"` at issuance (both the one-time
+initial swap and the daily renewal script) — safe here since Vault's
+address is static in this deployment, not something that changes.
+Confirmed live end-to-end after both fixes: `curl` (no `-k`) against
+Vault by IP returns `200`, and a full `registry/10-install.sh` /
+`n8n/10-install.sh` re-run completes cleanly with both services healthy.
+
+## Note on the Vault SSO account's real permissions
+
+The Authentik OIDC role for Vault originally inherited the built-in
+`default` policy — enough to log in, not enough to actually see or do
+anything once there (confirmed by the user: "vault information is not
+available to this sso login account"). `root` was considered and
+rejected (an auto-mode safety classifier itself declined to run that
+write directly, which is the right call — `root` bypasses every ACL
+Vault has). Instead, `vault/10-install.sh` now creates a scoped
+`sso-admin` policy (`secret/*`, `pki/*`, `auth/*` with sudo,
+`sys/mounts` read/list, `sys/policies/*`, `sys/health`, `identity/*`) and
+assigns it to `auth/oidc/role/default` in place of `default` — broad
+enough for real day-to-day admin work through the SSO account, without
+the blanket bypass `root` would mean.
+
+**Session length was also a real problem, not just permissions**: the
+role's `ttl` was left at `1h` (Vault's own example value from its docs),
+and the user hit "your auth token expired... you will need to
+re-authenticate" within a single normal session of using the UI.
+`token_max_ttl` stays at its 0/mount-default (~32 days) — this is just
+the per-login session length — but `ttl` is now `12h`, plus
+`token_no_default_policy=true` added to match the same hardening already
+applied to the `runner`/`harbor`/`n8n` AppRoles. Applied both in
+`vault/10-install.sh` and directly to the already-wired live role (the
+script's own idempotency check would otherwise skip re-applying it on a
+normal re-run, since it only checks whether the OIDC client_id matches).
+
+## Note on a disk-full incident during CA distribution (task #49)
+
+Worth recording since it corrupted trust-store state silently before
+being caught: while distributing Vault's root CA to every container's
+trust store, the NUC's root filesystem hit 100% used, which made
+Vault's own audit-log write fail — and Vault fails every request
+**closed** when it can't write its audit trail, including normally-public
+unauthenticated endpoints like `pki/ca/pem`. That returned a JSON error
+body (`{"errors":["internal error"]}`) instead of a real certificate,
+which got written straight into two trust stores before the disk-full
+condition was even noticed, breaking every subsequently-verified `curl`
+call using them. Root-caused via `df -h` and `journalctl` before taking
+any action; fixed by removing six of this session's own now-unneeded
+Incus snapshots (freed ~40GB), manually correcting the two corrupted
+trust-store files, and — the actual permanent fix —
+`trust_internal_ca()` in `lib.sh` now validates any cert with
+`openssl x509 -noout` before writing it anywhere, so a Vault error body
+can never silently corrupt a trust store again.
 
 ## What's next
 
