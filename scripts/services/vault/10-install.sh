@@ -92,12 +92,6 @@ else
         -keyout /etc/vault.d/tls/vault.key -out /etc/vault.d/tls/vault.crt \
         -subj "/CN=${VAULT_FQDN}" \
         -addext "subjectAltName=DNS:${VAULT_FQDN},IP:${VAULT_ADDRESS}"
-    # No host-side chown to a "vault" user needed (unlike the old
-    # systemd-supervised setup) — the official hashicorp/vault image's own
-    # entrypoint automatically chowns its bind-mounted config directory to
-    # its internal vault user on every container start, whenever the
-    # mounted content's ownership doesn't already match (confirmed by
-    # reading that entrypoint script directly, not assumed).
     incus exec "$VAULT_CONTAINER" -- chmod 640 /etc/vault.d/tls/vault.key
 fi
 
@@ -118,10 +112,7 @@ listener "tcp" {
   address       = "0.0.0.0:8200"
   # /vault/config, not /etc/vault.d — same reasoning as storage.path
   # above: this is the in-container path (bind-mounted from the host's
-  # /etc/vault.d/tls below), matching the image's own auto-chowned
-  # config directory so the TLS key files get correct ownership for
-  # free, without needing to know in advance what UID the image's
-  # internal "vault" user happens to be.
+  # /etc/vault.d/tls below).
   tls_cert_file = "/vault/config/tls/vault.crt"
   tls_key_file  = "/vault/config/tls/vault.key"
   tls_min_version = "tls12"
@@ -199,6 +190,23 @@ services:
 EOF
 incus file push "$VAULT_COMPOSE" "$VAULT_CONTAINER/opt/vault/docker-compose.yml"
 rm -f "$VAULT_COMPOSE"
+
+# hashicorp/vault:2.0.3's own default container USER is already the
+# unprivileged "vault" account, not root — confirmed live (`docker run
+# --rm hashicorp/vault:2.0.3 id` reports uid=100(vault) gid=1000(vault)).
+# The image's entrypoint only chowns bind-mounted /vault/config,
+# /vault/file, /vault/logs when it starts AS ROOT (it su-exec's down to
+# "vault" itself in that case) — since it never runs as root here, that
+# chown logic never fires, and every bind-mounted path stays root-owned
+# from the host side, unreadable by the container's actual process.
+# Determining the real UID/GID from the image itself (not hardcoding
+# "100:1000") so a future Vault version bump can't silently break this
+# if the image ever changes its internal user.
+incus exec "$VAULT_CONTAINER" -- docker pull -q "$VAULT_IMAGE_REF" >/dev/null
+VAULT_IMAGE_UID="$(incus exec "$VAULT_CONTAINER" -- docker run --rm --entrypoint '' "$VAULT_IMAGE_REF" id -u)"
+VAULT_IMAGE_GID="$(incus exec "$VAULT_CONTAINER" -- docker run --rm --entrypoint '' "$VAULT_IMAGE_REF" id -g)"
+log "chowning vault's bind-mounted paths to the image's own uid:gid (${VAULT_IMAGE_UID}:${VAULT_IMAGE_GID})"
+incus exec "$VAULT_CONTAINER" -- chown -R "${VAULT_IMAGE_UID}:${VAULT_IMAGE_GID}" /etc/vault.d /opt/vault/data /var/log/vault
 
 log "starting vault (containerized)"
 incus exec "$VAULT_CONTAINER" -- bash -c 'cd /opt/vault && docker compose up -d'
@@ -384,6 +392,11 @@ print("\n".join(d["ca_chain"]))' > "$TMP_CRT"
     incus file push "$TMP_KEY" "$VAULT_CONTAINER/etc/vault.d/tls/vault.key"
     shred -u "$TMP_CRT" "$TMP_KEY" 2>/dev/null || rm -f "$TMP_CRT" "$TMP_KEY"
     incus exec "$VAULT_CONTAINER" -- chmod 640 /etc/vault.d/tls/vault.key
+    # incus file push always writes as root — the container's vault
+    # process isn't root (see the uid:gid note above the first chown),
+    # so the freshly-pushed cert/key need the same re-chown before the
+    # restart below or vault fails to reload its config entirely.
+    incus exec "$VAULT_CONTAINER" -- chown "${VAULT_IMAGE_UID}:${VAULT_IMAGE_GID}" /etc/vault.d/tls/vault.crt /etc/vault.d/tls/vault.key
 
     log "restarting vault to pick up its new PKI-issued cert (will re-seal — unsealing again)"
     incus exec "$VAULT_CONTAINER" -- docker restart vault
@@ -420,12 +433,16 @@ print(d["certificate"])
 print("\n".join(d["ca_chain"]))' > "\$CERT_PATH"
 echo "\$CERT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["private_key"])' > /etc/vault.d/tls/vault.key
 chmod 640 /etc/vault.d/tls/vault.key
+# The container's vault process isn't root (hashicorp/vault:2.0.3's own
+# default container user), so its entrypoint never chowns bind-mounted
+# paths for us — this renewal script writes as root directly on the LXC,
+# so the freshly-written cert/key need an explicit re-chown or vault
+# fails to reload its config on the restart below.
+chown ${VAULT_IMAGE_UID}:${VAULT_IMAGE_GID} /etc/vault.d/tls/vault.crt /etc/vault.d/tls/vault.key
 
 # This renewal script runs on the LXC's own systemd timer (outside
 # docker) — vault itself runs containerized, so "restart" means the
-# container, not a host-level systemd unit. No host-side chown needed
-# either: the container's own entrypoint re-chowns its bind-mounted
-# config directory to its internal vault user on every restart.
+# container, not a host-level systemd unit.
 docker restart vault
 for _ in \$(seq 1 30); do
     curl -sk -o /dev/null "https://127.0.0.1:8200/v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200" && break
