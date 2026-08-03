@@ -60,12 +60,16 @@ incus exec "$RUNNER_CONTAINER" -- bash -c '
     dpkg -s docker.io >/dev/null 2>&1 && dpkg -s jq >/dev/null 2>&1 && dpkg -s git >/dev/null 2>&1
 '
 
-log "trusting the registry's cert so job steps can docker push/pull over TLS"
-TMP_CERT="$(mktemp)"
-incus file pull "registry/etc/harbor/ssl/${REGISTRY_FQDN}.crt" "$TMP_CERT"
-incus file push "$TMP_CERT" "$RUNNER_CONTAINER/usr/local/share/ca-certificates/registry-$(echo "$DOMAIN" | tr '.' '-').crt"
-rm -f "$TMP_CERT"
-incus exec "$RUNNER_CONTAINER" -- bash -c 'update-ca-certificates && systemctl restart docker'
+if ! container_exists "registry"; then
+    log "registry not yet deployed — skipping registry cert trust for now (re-run this script after registry/10-install.sh)"
+else
+    log "trusting the registry's cert so job steps can docker push/pull over TLS"
+    TMP_CERT="$(mktemp)"
+    incus file pull "registry/etc/harbor/ssl/${REGISTRY_FQDN}.crt" "$TMP_CERT"
+    incus file push "$TMP_CERT" "$RUNNER_CONTAINER/usr/local/share/ca-certificates/registry-$(echo "$DOMAIN" | tr '.' '-').crt"
+    rm -f "$TMP_CERT"
+    incus exec "$RUNNER_CONTAINER" -- bash -c 'update-ca-certificates && systemctl restart docker'
+fi
 
 log "creating dedicated gha user (in the docker group, not root)"
 incus exec "$RUNNER_CONTAINER" -- bash -c '
