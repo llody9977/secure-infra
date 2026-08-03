@@ -181,6 +181,25 @@ rm -f "$TMP_PW_FILE"
 
 fi  # end of "$defectdojo_already_installed" = false — fresh-install-only steps
 
+# DD_ALLOWED_HOSTS specifically (not the rest of .env — those are secrets
+# that must never rotate on an idempotent re-run) needs to stay correct
+# even on an already-installed instance: the fresh-install block above
+# only ever writes .env once, so an already-running container never
+# picked up DEFECTDOJO_EXTERNAL_FQDN when it was added after the fact —
+# confirmed live, this is exactly what left aspm.${DOMAIN} 400ing with
+# Django's own ALLOWED_HOSTS rejection after the rename, even though
+# DNS/ingress routing was already correct. Only actually restarts
+# anything when the value is genuinely out of date.
+DESIRED_ALLOWED_HOSTS="DD_ALLOWED_HOSTS=${DEFECTDOJO_FQDN},${DEFECTDOJO_EXTERNAL_FQDN},${DEFECTDOJO_ADDRESS},localhost"
+CURRENT_ALLOWED_HOSTS="$(incus exec "$DEFECTDOJO_CONTAINER" -- grep '^DD_ALLOWED_HOSTS=' /opt/defectdojo/.env 2>/dev/null || true)"
+if [ "$CURRENT_ALLOWED_HOSTS" != "$DESIRED_ALLOWED_HOSTS" ]; then
+    log "DD_ALLOWED_HOSTS out of date on '$DEFECTDOJO_CONTAINER' (was: ${CURRENT_ALLOWED_HOSTS:-unset}) — updating and restarting the app services"
+    incus exec "$DEFECTDOJO_CONTAINER" -- sed -i "s|^DD_ALLOWED_HOSTS=.*|${DESIRED_ALLOWED_HOSTS}|" /opt/defectdojo/.env
+    incus exec "$DEFECTDOJO_CONTAINER" -- bash -c 'cd /opt/defectdojo && docker compose restart uwsgi nginx celerybeat celeryworker'
+else
+    log "DD_ALLOWED_HOSTS already up to date, skipping"
+fi
+
 # Additive: also into Vault for a single secrets inventory, same as
 # Harbor's admin password (see registry/10-install.sh) — doesn't change
 # how DefectDojo itself boots/authenticates, which still reads the
