@@ -160,7 +160,18 @@ server {
 
     location / {
         proxy_pass http://127.0.0.1:11434;
-        proxy_set_header Host \$http_host;
+        # Deliberately NOT \$http_host here, unlike every other proxy_pass
+        # in this repo: Ollama has its own DNS-rebinding protection that
+        # validates the Host header it receives against a trusted allowlist
+        # (localhost/127.0.0.1 by default) and returns a bare 403 for
+        # anything else — confirmed live, "llm.\${DOMAIN}" got rejected even
+        # though this exact request reaches Ollama correctly otherwise.
+        # Since Ollama is loopback-only on this same container regardless
+        # (see the systemd unit above), rewriting the header it sees to
+        # "localhost" satisfies its own check without weakening anything —
+        # the actual access boundary is still nginx's TLS listener + the
+        # mgmt-acl rule, not this header.
+        proxy_set_header Host localhost;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
