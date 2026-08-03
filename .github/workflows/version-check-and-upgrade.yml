@@ -127,9 +127,26 @@ jobs:
             defectdojo)
               CURRENT="$(grep -oP 'DEFECTDOJO_VERSION="\K[^"]+' config/defectdojo.env)"
               if [ "$CURRENT" != "$TARGET" ]; then
-                COMMIT="$(curl -sf -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+                # DefectDojo's release tags are annotated, not lightweight --
+                # refs/tags/<tag>'s own object.sha is the TAG OBJECT, not the
+                # commit it points to. Hit this live: a version pinned this
+                # way failed defectdojo/10-install.sh's own commit-mismatch
+                # check outright. Dereferencing one level further
+                # (git/tags/<sha>) whenever the ref's object type says "tag"
+                # gets the real commit; a lightweight tag (object type
+                # "commit") needs no extra step.
+                REF_OBJECT="$(curl -sf -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
                   "https://api.github.com/repos/DefectDojo/django-DefectDojo/git/refs/tags/${TARGET}" \
-                  | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["sha"])')"
+                  | python3 -c 'import json,sys; d=json.load(sys.stdin)["object"]; print(d["sha"], d["type"])')"
+                REF_SHA="${REF_OBJECT%% *}"
+                REF_TYPE="${REF_OBJECT##* }"
+                if [ "$REF_TYPE" = "tag" ]; then
+                  COMMIT="$(curl -sf -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+                    "https://api.github.com/repos/DefectDojo/django-DefectDojo/git/tags/${REF_SHA}" \
+                    | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["sha"])')"
+                else
+                  COMMIT="$REF_SHA"
+                fi
                 sed -i "s|DEFECTDOJO_VERSION=\"${CURRENT}\"|DEFECTDOJO_VERSION=\"${TARGET}\"|" config/defectdojo.env
                 sed -i "s|DEFECTDOJO_COMMIT=\"[^\"]*\"|DEFECTDOJO_COMMIT=\"${COMMIT}\"|" config/defectdojo.env
                 CHANGED=true
