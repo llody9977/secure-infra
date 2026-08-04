@@ -1574,6 +1574,110 @@ to resolve `${SUDO_USER:-$USER}`'s home via `getent`, matching
 `registry/10-install.sh`'s own DEPLOY_USER/DEPLOY_HOME pattern, so the
 scripts work correctly whether invoked directly or under `sudo`.
 
+## Note on cryptographic image attestation (cosign + SBOM)
+
+Prompted by a direct question about the actual security value of the
+quarantine->trusted pipeline above: "present in the `trusted` Harbor
+project" was, until this note, the *entire* signal that an image had
+cleared the scan/evaluate gate — and that is a weak control on its own.
+The digest of a promoted image is byte-identical to whatever sat in
+`quarantine` (`promote-image.sh` only ever copies an artifact by
+reference, it never rebuilds or re-tags the underlying bytes), so a
+consumer trusting "this Harbor project name" is trusting Harbor's own
+access control (which robot can push where), not any independently-
+checkable, portable proof. Two images with the identical hash could sit
+in either project; nothing about the digest itself says which one is
+"approved."
+
+**Design choice: Vault Transit as the signing backend, not Sigstore's
+keyless flow (Fulcio + Rekor).** Keyless signing needs either a public
+certificate authority + transparency log, or self-hosting both — real
+infrastructure this homelab doesn't otherwise need, for identity-binding
+(OIDC) that doesn't map cleanly onto "this one pipeline" anyway. Vault
+is already this stack's root of trust for PKI and every other secret;
+its Transit secrets engine can act as cosign's KMS backend directly
+(`cosign ... --key hashivault://<key>`) — the private key never leaves
+Vault, never touches disk, and needs zero new infrastructure. This also
+means a full destroy+recreate handles key rotation for free: a fresh
+Vault gets a fresh Transit key the same way it already gets a fresh PKI
+root CA, and there's no old signed artifact anywhere that needs to keep
+verifying under an old key, since Harbor (and every signed image in it)
+gets wiped in the same rebuild.
+
+**What gets set up (`registry/10-install.sh`, "Vault Transit: cosign's
+signing key" section)**:
+- Vault's `transit` secrets engine, enabled once, idempotently.
+- One asymmetric signing key, `cosign-registry-promote` (ecdsa-p256).
+- Two distinct AppRoles, least-privilege in the same spirit as every
+  other AppRole in this repo: `registry-cosign-sign` (`update` on
+  `transit/sign/<key>`, `read` on `transit/keys/<key>`) and
+  `registry-cosign-verify` (`read` on `transit/keys/<key>` only — the
+  public half of the key, never sign capability). Both roles'
+  role_id/secret_id files live *inside the `registry` container itself*
+  (`/root/vault-cosign-{sign,verify}-{role,secret}-id`), not on the host
+  — the actual `cosign sign`/`cosign verify` invocations run there, since
+  that's the one container with cosign+syft installed and confirmed
+  direct network reachability to both Vault (mgmt's 8200 ACL rule allows
+  every zone in) and Harbor (this container IS Harbor).
+- `cosign` (sigstore) and `syft` (anchore, SBOM generation) installed as
+  pinned-version, checksum-verified static binaries (`lib.sh`'s
+  `install_cosign_syft()`) — same discipline as Harbor's own
+  `HARBOR_SHA256`, not a curl-to-bash installer.
+
+**What happens at promotion time (`promote-image.sh`)**: after the
+existing Harbor artifact-copy (quarantine -> trusted, unchanged), it
+resolves the digest now sitting in `trusted`, then — entirely inside the
+`registry` container — logs into Vault with the sign AppRole, `cosign
+sign`s that exact digest, generates an SPDX SBOM with `syft`, and
+`cosign attest`s it to the same digest. Only a PROMOTE outcome ever gets
+signed; a REJECT never produces a signature, matching the existing
+reject-image.sh behavior (delete from quarantine, nothing more).
+
+**What verifies it before anything loads the image (`export-trusted-
+image.sh`, and `registry/10-install.sh`'s own Harbor repoint)**: both now
+log into Vault with the *read-only* verify AppRole and run `cosign
+verify` + `cosign verify-attestation` against the live Harbor reference
+before ever moving the image anywhere — `export-trusted-image.sh` before
+building its OCI archive for the incus-file transfer to vault/idp/
+defectdojo, Harbor's own repoint before rewriting its compose file at
+all. A verification failure aborts the whole script (ordinary `set -e`
+propagation) — nothing gets loaded into any container's docker daemon on
+an unverified image. This is what actually closes the loop: "approved"
+is now something every consumer independently, cryptographically checks,
+not something they take on faith because of which Harbor project a
+digest happens to sit in.
+
+**Digest pinning, the other half of "verify the SHA" (`config/
+vendor_image_digests.env`)**: `config/vendor_images.env` still pins by
+tag alone for readability and because every existing consumer of that
+file extracts the tag via `${upstream_ref##*:}` (a trailing `@sha256:...`
+suffix would break that everywhere it's used). Instead,
+`vendor_image_digests.env` is a separate `image-name:tag:digest` lookup
+table that only `import-vendor-image.sh` — the one place that actually
+pulls from upstream — consults: if a pinned digest exists for the target
+name:tag, the actual upstream reference passed to skopeo becomes
+`name:tag@digest`, which is self-verifying (content-addressed, so a
+mismatch fails the pull outright rather than silently accepting whatever
+the tag currently resolves to). Not fatal if a freshly-bumped version
+has no pinned digest yet — falls back to a plain tag pull with a clear
+warning, so a version bump doesn't hard-block on resolving its digest by
+hand first; the workflow is meant to be lockfile-style (resolve once,
+by hand, when you bump a version — same as `HARBOR_SHA256` above it).
+
+**A real, unrelated bug found while resolving these digests**:
+`vendor_images.env` had `harbor:valkey-photon:goharbor/valkey-photon:
+v2.14.4` — but Harbor didn't switch `redis-photon` -> `valkey-photon`
+until the v2.15 line; confirmed by reading v2.14.4's own live
+`docker-compose.yml` directly (the running service is literally named
+`redis`, image `goharbor/redis-photon`). That upstream reference never
+existed at this pinned version, so this one entry had been silently
+failing every single import run and getting miscounted as an "errored"
+outcome indistinguishable from a real scan failure — nobody had noticed
+because `import-and-promote-vendor-images.sh` deliberately doesn't treat
+one image's failure as fatal to the batch (see the note above). Fixed
+alongside the digest pinning, since resolving this entry's digest is
+what surfaced the pull failure in the first place.
+
 ## Note on a silent Harbor TLS cert bug (found during Authentik/OIDC work)
 
 Harbor's externally-served TLS certificate had been self-signed the

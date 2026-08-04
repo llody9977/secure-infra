@@ -37,6 +37,40 @@ CREDS_JSON="$(curl -sk "${VAULT_URL}/v1/secret/data/registry/robot-pull-trusted"
 ROBOT_NAME="$(echo "$CREDS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["name"])')"
 ROBOT_SECRET="$(echo "$CREDS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["secret"])')"
 
+# Being in the "trusted" project is no longer, on its own, proof an image
+# was actually scanned and approved -- the digest is byte-identical to
+# whatever sat in quarantine, so project membership alone is a weak
+# control (see registry/promote-image.sh's own header comment). What
+# actually proves it now is the cosign signature + SBOM attestation
+# promote-image.sh writes at promotion time. Verifying BEFORE this script
+# ever exports the image anywhere -- using a read-only verify AppRole
+# that can only read the signing key's PUBLIC half, never sign with it --
+# means every consumer of `trusted` independently checks this, rather
+# than trusting Harbor's own project structure on faith. A failure here
+# aborts the whole script (set -e propagates the nested command's
+# failure) before anything gets moved into any container's docker daemon.
+log "verifying cosign signature + sbom attestation for ${TRUSTED_REF} before exporting it anywhere"
+incus exec "$REGISTRY_CONTAINER" -- env \
+    VAULT_ADDR="$VAULT_URL" \
+    ROBOT_NAME="$ROBOT_NAME" ROBOT_SECRET="$ROBOT_SECRET" \
+    REGISTRY_FQDN="$REGISTRY_FQDN" TRUSTED_REF="$TRUSTED_REF" \
+    COSIGN_KEY_NAME="cosign-registry-promote" \
+    bash -c '
+        set -euo pipefail
+        ROLE_ID=$(cat /root/vault-cosign-verify-role-id)
+        SECRET_ID=$(cat /root/vault-cosign-verify-secret-id)
+        VERIFY_TOKEN=$(curl -s -X POST "${VAULT_ADDR}/v1/auth/approle/login" \
+            -d "{\"role_id\":\"${ROLE_ID}\",\"secret_id\":\"${SECRET_ID}\"}" \
+            | grep -oP "\"client_token\":\"\K[^\"]*")
+        [ -n "$VERIFY_TOKEN" ] || { echo "cosign verify: vault auth failed" >&2; exit 1; }
+        export VAULT_TOKEN="$VERIFY_TOKEN"
+
+        echo "$ROBOT_SECRET" | cosign login "$REGISTRY_FQDN" -u "$ROBOT_NAME" --password-stdin
+
+        cosign verify --key "hashivault://${COSIGN_KEY_NAME}" "$TRUSTED_REF"
+        cosign verify-attestation --type spdx --key "hashivault://${COSIGN_KEY_NAME}" "$TRUSTED_REF" >/dev/null
+    '
+
 # docker pull + docker save + docker load (tried first) turned out
 # fundamentally unreliable for some upstream images — confirmed live
 # (import-vendor-image.sh hit the identical failure mode): docker's own
@@ -56,6 +90,7 @@ ROBOT_SECRET="$(echo "$CREDS_JSON" | python3 -c 'import json,sys; print(json.loa
 # store, which trust_internal_ca() already populates.
 incus exec "$REGISTRY_CONTAINER" -- command -v skopeo >/dev/null 2>&1 || incus exec "$REGISTRY_CONTAINER" -- bash -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y skopeo'
 incus exec "$DEST_CONTAINER" -- command -v skopeo >/dev/null 2>&1 || incus exec "$DEST_CONTAINER" -- bash -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y skopeo'
+install_cosign_syft "$REGISTRY_CONTAINER"
 
 TAR_NAME="trusted-image-export-$$.tar"
 HOST_TMP="$(mktemp -d)"

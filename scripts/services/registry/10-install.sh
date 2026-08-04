@@ -15,8 +15,19 @@
 #     severity) — confirmed live that it 412'd pulls of images our own
 #     pipeline had already correctly promoted, since nearly every base
 #     image carries some unpatched-but-unexploited Critical CVE.
-# "Present in trusted" means "approved" — nothing is ever pushed there
-# directly. config/dns/hosts.env places this container; nothing here
+# "Present in trusted" alone is NOT what "approved" means -- nothing is
+# ever pushed there directly (RBAC restricts that to the `promote` robot
+# only), but project membership by itself is still a weak control: the
+# digest is byte-identical to whatever sat in quarantine, so a consumer
+# trusting "this Harbor project name" is trusting Harbor's own access
+# control, not any independently-checkable proof. What actually proves
+# "approved" is the cosign signature + SBOM attestation promote-image.sh
+# writes at promotion time (Vault Transit-backed key, see this file's own
+# "Vault Transit: cosign's signing key" section below) -- every consumer
+# of a trusted image verifies that signature before ever loading it
+# (export-trusted-image.sh, and this file's own Harbor repoint), rather
+# than trusting the project structure on faith.
+# config/dns/hosts.env places this container; nothing here
 # should need editing to retarget to a different domain/subnet plan.
 set -euo pipefail
 exec </dev/null   # never block on stdin — some remote-exec transports don't inherit /dev/null reliably
@@ -484,6 +495,136 @@ else
     sudo -u "$DEPLOY_USER" chmod 600 "$SECRET_ID_FILE"
 fi
 
+# --- Vault Transit: cosign's signing key for the promotion pipeline.
+# This becomes the actual cryptographic root of "approved" from here on.
+# Harbor project membership (quarantine vs trusted) used to be the ONLY
+# signal that an image had cleared the scan/evaluate gate -- a weak
+# control on its own, since the digest is identical in both projects; a
+# consumer trusting "this Harbor project name" is trusting Harbor's own
+# access control, not any independently-checkable proof. Transit's
+# asymmetric keys never expose private key material over the API at all
+# -- cosign's own hashivault:// KMS provider signs by calling
+# transit/sign/<key> and has Vault perform the signing operation itself,
+# so the key never leaves Vault, matching this repo's existing PKI root
+# CA (also Vault-held, never exported).
+#
+# A full destroy+recreate of vault wipes this key along with everything
+# else -- deliberately not a problem to solve: a full rebuild also wipes
+# Harbor (and therefore every existing signature/attestation) and every
+# consuming container gets a fresh pull, so there is no old signed
+# artifact anywhere that would need to keep verifying under an old key.
+# Each rebuild's own promotions get signed fresh under whatever key that
+# rebuild's Vault generates -- self-consistent by construction, same
+# reasoning already accepted for Vault's PKI root CA being regenerated
+# on every rebuild too.
+log "ensuring vault's transit secrets engine + cosign signing key exist"
+if curl -s "${VAULT_URL}/v1/sys/mounts" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" | grep -q '"transit/"'; then
+    log "vault's transit secrets engine already enabled, skipping"
+else
+    log "enabling vault's transit secrets engine"
+    curl -s -X POST "${VAULT_URL}/v1/sys/mounts/transit" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+        -d '{"type": "transit"}' >/dev/null
+fi
+
+COSIGN_KEY_NAME="cosign-registry-promote"
+COSIGN_KEY_CODE="$(curl -s -o /dev/null -w '%{http_code}' "${VAULT_URL}/v1/transit/keys/${COSIGN_KEY_NAME}" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
+if [ "$COSIGN_KEY_CODE" = "200" ]; then
+    log "cosign signing key '${COSIGN_KEY_NAME}' already exists, skipping"
+else
+    log "creating cosign signing key '${COSIGN_KEY_NAME}' (ecdsa-p256)"
+    curl -s -X POST "${VAULT_URL}/v1/transit/keys/${COSIGN_KEY_NAME}" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+        -d '{"type": "ecdsa-p256"}' >/dev/null
+fi
+
+# Two distinct AppRoles, not one -- least privilege in the same spirit as
+# every other AppRole in this repo: a verifier (anything loading a
+# "trusted" image into a container's docker daemon) only ever needs to
+# read the PUBLIC half of this key, never sign capability. Both roles'
+# credentials live inside THIS container (not the host, unlike registry-
+# promote above) because the actual `cosign sign`/`cosign verify`
+# invocations run here -- this is the one container with cosign+syft
+# installed and direct network reachability to both Vault (mgmt's 8200
+# rule allows every zone in) and Harbor (this container IS Harbor).
+log "ensuring vault policies + AppRoles exist for cosign signing and verification"
+SIGN_POLICY_JSON="$(python3 -c "
+import json
+print(json.dumps({'policy': f'''
+path \"transit/sign/${COSIGN_KEY_NAME}\" {{
+  capabilities = [\"update\"]
+}}
+path \"transit/keys/${COSIGN_KEY_NAME}\" {{
+  capabilities = [\"read\"]
+}}
+'''}))
+")"
+curl -s -X PUT "${VAULT_URL}/v1/sys/policies/acl/registry-cosign-sign" \
+    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "$SIGN_POLICY_JSON" >/dev/null
+
+VERIFY_POLICY_JSON="$(python3 -c "
+import json
+print(json.dumps({'policy': f'''
+path \"transit/keys/${COSIGN_KEY_NAME}\" {{
+  capabilities = [\"read\"]
+}}
+'''}))
+")"
+curl -s -X PUT "${VAULT_URL}/v1/sys/policies/acl/registry-cosign-verify" \
+    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "$VERIFY_POLICY_JSON" >/dev/null
+
+curl -s -X POST "${VAULT_URL}/v1/auth/approle/role/registry-cosign-sign" \
+    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+    -d '{"token_policies": "registry-cosign-sign", "token_no_default_policy": true, "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
+    >/dev/null
+curl -s -X POST "${VAULT_URL}/v1/auth/approle/role/registry-cosign-verify" \
+    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+    -d '{"token_policies": "registry-cosign-verify", "token_no_default_policy": true, "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
+    >/dev/null
+
+provision_cosign_approle_creds() {
+    local role="$1" role_id_path="$2" secret_id_path="$3"
+    local role_id
+    role_id="$(curl -s "${VAULT_URL}/v1/auth/approle/role/${role}/role-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["role_id"])')"
+    local tmp_role_id
+    tmp_role_id="$(mktemp)"
+    printf '%s' "$role_id" > "$tmp_role_id"
+    incus file push "$tmp_role_id" "${REGISTRY_CONTAINER}${role_id_path}"
+    shred -u "$tmp_role_id" 2>/dev/null || rm -f "$tmp_role_id"
+    incus exec "$REGISTRY_CONTAINER" -- chmod 600 "$role_id_path"
+
+    # Same "file existing doesn't mean it's still valid" check as every
+    # other AppRole in this repo -- a rebuilt vault wipes previously
+    # issued secret_ids even though a leftover file survives.
+    local need_new_secret_id=true
+    if incus exec "$REGISTRY_CONTAINER" -- test -f "$secret_id_path"; then
+        local existing_secret_id lookup_code
+        existing_secret_id="$(incus exec "$REGISTRY_CONTAINER" -- cat "$secret_id_path")"
+        lookup_code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${VAULT_URL}/v1/auth/approle/role/${role}/secret-id/lookup" \
+            -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "{\"secret_id\":\"${existing_secret_id}\"}")"
+        [ "$lookup_code" = "200" ] && need_new_secret_id=false
+    fi
+
+    if [ "$need_new_secret_id" = false ]; then
+        log "${role}'s existing vault secret_id is still valid, skipping generation"
+    else
+        log "${role}'s vault secret_id is missing or no longer valid (e.g. vault was rebuilt), generating a new one"
+        local secret_id tmp_secret_id
+        secret_id="$(curl -s -X POST "${VAULT_URL}/v1/auth/approle/role/${role}/secret-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["secret_id"])')"
+        tmp_secret_id="$(mktemp)"
+        printf '%s' "$secret_id" > "$tmp_secret_id"
+        incus file push "$tmp_secret_id" "${REGISTRY_CONTAINER}${secret_id_path}"
+        shred -u "$tmp_secret_id" 2>/dev/null || rm -f "$tmp_secret_id"
+        incus exec "$REGISTRY_CONTAINER" -- chmod 600 "$secret_id_path"
+    fi
+}
+
+provision_cosign_approle_creds registry-cosign-sign /root/vault-cosign-sign-role-id /root/vault-cosign-sign-secret-id
+provision_cosign_approle_creds registry-cosign-verify /root/vault-cosign-verify-role-id /root/vault-cosign-verify-secret-id
+
+log "ensuring cosign + syft are installed in '$REGISTRY_CONTAINER'"
+install_cosign_syft "$REGISTRY_CONTAINER"
+
 log "ensuring quarantine's scan-completed webhook targets n8n"
 incus exec "$REGISTRY_CONTAINER" -- bash -c "
     set -e
@@ -759,11 +900,51 @@ else
         if [ "$HARBOR_TRUSTED_COUNT" -ne "$HARBOR_IMAGE_COUNT" ]; then
             log "trusted doesn't have all of harbor's own images yet — skipping repoint for now (re-run this script once every image has been promoted, e.g. after upgrading past whatever caused a rejection above)"
         else
-        log "repointing harbor's own compose file to pull from trusted"
         PULL_TRUSTED_JSON="$(curl -s "${VAULT_URL}/v1/secret/data/registry/robot-pull-trusted" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
         PULL_TRUSTED_NAME="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["name"])')"
         PULL_TRUSTED_SECRET="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["secret"])')"
 
+        # Same reasoning as export-trusted-image.sh's own verification step:
+        # being in `trusted` is no longer proof on its own, since the digest
+        # is identical to whatever sat in quarantine -- the cosign
+        # signature + SBOM attestation promote-image.sh wrote at promotion
+        # time is what actually proves it. Harbor doesn't go through
+        # export-trusted-image.sh for its OWN repoint (it's the same
+        # container, no mgmt-zone restriction to route around), so this
+        # verification has to happen here directly instead. Verifying
+        # BEFORE the compose file gets rewritten at all -- a failure here
+        # aborts the whole script rather than leaving the compose file
+        # pointed at an image that never got checked.
+        log "verifying cosign signature + sbom attestation for every one of harbor's own images before repointing to any of them"
+        for entry in $VENDOR_IMAGES; do
+            entry_service="${entry%%:*}"
+            [ "$entry_service" = "harbor" ] || continue
+            rest="${entry#*:}"
+            image_name="${rest%%:*}"
+            upstream_ref="${rest#*:}"
+            tag="${upstream_ref##*:}"
+            VERIFY_REF="${REGISTRY_FQDN}/trusted/${image_name}:${tag}"
+            incus exec "$REGISTRY_CONTAINER" -- env \
+                VAULT_ADDR="$VAULT_URL" \
+                PULL_TRUSTED_NAME="$PULL_TRUSTED_NAME" PULL_TRUSTED_SECRET="$PULL_TRUSTED_SECRET" \
+                REGISTRY_FQDN="$REGISTRY_FQDN" VERIFY_REF="$VERIFY_REF" \
+                COSIGN_KEY_NAME="$COSIGN_KEY_NAME" \
+                bash -c '
+                    set -euo pipefail
+                    ROLE_ID=$(cat /root/vault-cosign-verify-role-id)
+                    SECRET_ID=$(cat /root/vault-cosign-verify-secret-id)
+                    VERIFY_TOKEN=$(curl -s -X POST "${VAULT_ADDR}/v1/auth/approle/login" \
+                        -d "{\"role_id\":\"${ROLE_ID}\",\"secret_id\":\"${SECRET_ID}\"}" \
+                        | grep -oP "\"client_token\":\"\K[^\"]*")
+                    [ -n "$VERIFY_TOKEN" ] || { echo "cosign verify: vault auth failed" >&2; exit 1; }
+                    export VAULT_TOKEN="$VERIFY_TOKEN"
+                    echo "$PULL_TRUSTED_SECRET" | cosign login "$REGISTRY_FQDN" -u "$PULL_TRUSTED_NAME" --password-stdin
+                    cosign verify --key "hashivault://${COSIGN_KEY_NAME}" "$VERIFY_REF"
+                    cosign verify-attestation --type spdx --key "hashivault://${COSIGN_KEY_NAME}" "$VERIFY_REF" >/dev/null
+                '
+        done
+
+        log "repointing harbor's own compose file to pull from trusted"
         SED_ARGS=()
         for entry in $VENDOR_IMAGES; do
             entry_service="${entry%%:*}"

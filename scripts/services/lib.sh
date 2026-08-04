@@ -160,3 +160,45 @@ trust_internal_ca() {
         update-ca-certificates >/dev/null
     fi
 }
+
+# Installs cosign + syft inside a container -- image signing/SBOM tooling
+# for the quarantine->trusted promotion pipeline (registry/promote-image.sh,
+# registry/export-trusted-image.sh, registry/10-install.sh's own Harbor
+# repoint). Pinned to a specific release + its own published checksum
+# (same discipline as Harbor's own HARBOR_SHA256 in registry/10-install.sh),
+# verified before installing -- not a curl-to-bash installer, and not
+# trusting whatever a freshly-fetched checksums.txt says at install time
+# either, since that file travels over the exact same channel as the
+# binary itself and proves nothing on its own.
+install_cosign_syft() {
+    local container="$1"
+    local cosign_version="v3.1.2" cosign_sha256="f7622ed3cf22e55e1ae6377c080979ff77a22da9981c11df222a2e444991e7cf"
+    local syft_version="1.50.0" syft_sha256="bf7b29ff57f06da30918266a0e1c2885a8f99784798d1bdb1628886aa015d788"
+
+    if incus exec "$container" -- test -x /usr/local/bin/cosign; then
+        log "cosign already installed in '$container', skipping"
+    else
+        log "installing cosign ${cosign_version} in '$container'"
+        incus exec "$container" -- bash -c "
+            set -e
+            curl -sL -o /tmp/cosign-linux-amd64 'https://github.com/sigstore/cosign/releases/download/${cosign_version}/cosign-linux-amd64'
+            echo '${cosign_sha256}  /tmp/cosign-linux-amd64' | sha256sum -c -
+            install -m 755 /tmp/cosign-linux-amd64 /usr/local/bin/cosign
+            rm -f /tmp/cosign-linux-amd64
+        "
+    fi
+
+    if incus exec "$container" -- test -x /usr/local/bin/syft; then
+        log "syft already installed in '$container', skipping"
+    else
+        log "installing syft ${syft_version} in '$container'"
+        incus exec "$container" -- bash -c "
+            set -e
+            curl -sL -o /tmp/syft.tar.gz 'https://github.com/anchore/syft/releases/download/v${syft_version}/syft_${syft_version}_linux_amd64.tar.gz'
+            echo '${syft_sha256}  /tmp/syft.tar.gz' | sha256sum -c -
+            tar -xzf /tmp/syft.tar.gz -C /tmp syft
+            install -m 755 /tmp/syft /usr/local/bin/syft
+            rm -f /tmp/syft.tar.gz /tmp/syft
+        "
+    fi
+}

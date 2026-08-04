@@ -16,9 +16,34 @@ source ../lib.sh
 source ../../../config/common.env
 source ../../../config/networks/zones.env
 source ../../../config/dns/hosts.env
+source ../../../config/vendor_image_digests.env
 
 UPSTREAM_REF="${1:?usage: import-vendor-image.sh <upstream-ref> <target-name:tag>}"
 TARGET_REF="${2:?usage: import-vendor-image.sh <upstream-ref> <target-name:tag>}"
+
+# A tag alone is mutable -- if upstream ever re-pushed different content
+# under an already-pinned tag, a plain tag-based pull would silently
+# accept it. Pulling `name:tag@digest` instead is self-verifying: skopeo
+# resolves the exact content-addressed bytes, and fails outright on a
+# mismatch rather than accepting whatever the tag happens to point at
+# right now. Looked up by TARGET_REF (this pipeline's own stable
+# image-name:tag), not UPSTREAM_REF, since that's the same key
+# config/vendor_image_digests.env is keyed on. Not fatal if unpinned yet
+# -- a version bump in vendor_images.env with no matching digest entry
+# falls back to a plain tag pull with a clear warning, so bumping a
+# version doesn't hard-block on resolving its digest by hand first.
+PINNED_DIGEST=""
+for entry in $VENDOR_IMAGE_DIGESTS; do
+    entry_name_tag="${entry%%:sha256:*}"
+    [ "$entry_name_tag" = "$TARGET_REF" ] || continue
+    PINNED_DIGEST="sha256:${entry#*:sha256:}"
+    break
+done
+if [ -n "$PINNED_DIGEST" ]; then
+    UPSTREAM_REF="${UPSTREAM_REF}@${PINNED_DIGEST}"
+else
+    echo "WARNING: '${TARGET_REF}' has no pinned digest in config/vendor_image_digests.env -- pulling by tag alone (see that file's own header for the lockfile-style workflow to close this)" >&2
+fi
 
 REGISTRY_CONTAINER="registry"
 REGISTRY_FQDN="registry.${DOMAIN}"
