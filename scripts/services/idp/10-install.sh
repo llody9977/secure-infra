@@ -312,12 +312,6 @@ else
         log "trusted doesn't have all of authentik's own images yet — skipping repoint for now (re-run this script once every image has been promoted)"
     else
     log "repointing authentik's own .env to pull from trusted"
-    VAULT_ADDRESS_FOR_BACKFILL="$(resolve_host_ip vault)"
-    VAULT_URL_FOR_BACKFILL="https://${VAULT_ADDRESS_FOR_BACKFILL}:8200"
-    VAULT_ROOT_TOKEN_FOR_BACKFILL="$(incus exec vault -- python3 -c "import json; print(json.load(open('/root/vault-init-credentials.json'))['root_token'])")"
-    PULL_TRUSTED_JSON="$(curl -sk "${VAULT_URL_FOR_BACKFILL}/v1/secret/data/registry/robot-pull-trusted" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN_FOR_BACKFILL}")"
-    PULL_TRUSTED_NAME="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["name"])')"
-    PULL_TRUSTED_SECRET="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["secret"])')"
 
     # Tags derived from config/vendor_images.env itself (not hardcoded
     # here a second time) so there's exactly one place to update when any
@@ -346,10 +340,23 @@ else
     done
     incus exec "$IDP_CONTAINER" -- sed -i "${SED_ARGS[@]}" /opt/idp/.env
 
-    log "logging in as pull-trusted and pulling authentik's new images (while it's still up to serve them)"
-    incus exec "$IDP_CONTAINER" -- docker logout "$REGISTRY_FQDN" >/dev/null 2>&1 || true
-    echo "$PULL_TRUSTED_SECRET" | incus exec "$IDP_CONTAINER" -- docker login "$REGISTRY_FQDN" -u "$PULL_TRUSTED_NAME" --password-stdin
-    incus exec "$IDP_CONTAINER" -- bash -c 'cd /opt/idp && docker compose pull'
+    # Not a direct docker login/pull from inside the idp container:
+    # confirmed live (timeout connecting to registry.home.arap) that idp
+    # sits in the mgmt zone same as vault/defectdojo, with the identical
+    # network restriction already documented in export-trusted-image.sh's
+    # own header comment. Fetching each of idp's 3 images individually via
+    # the same incus-file-based export mechanism already built for
+    # defectdojo/vault instead of a direct pull.
+    log "fetching authentik's new images via export-trusted-image.sh (idp has no direct network path to harbor)"
+    for entry in $VENDOR_IMAGES; do
+        entry_service="${entry%%:*}"
+        [ "$entry_service" = "idp" ] || continue
+        rest="${entry#*:}"
+        image_name="${rest%%:*}"
+        upstream_ref="${rest#*:}"
+        tag="${upstream_ref##*:}"
+        (cd ../registry && ./export-trusted-image.sh "${image_name}:${tag}" "$IDP_CONTAINER")
+    done
     incus exec "$IDP_CONTAINER" -- bash -c 'cd /opt/idp && docker compose up -d'
 
     log "waiting for authentik to come back up on the trusted images"
