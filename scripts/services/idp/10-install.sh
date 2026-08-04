@@ -266,7 +266,13 @@ if ! container_exists "defectdojo"; then
     log "defectdojo not yet deployed — skipping authentik's own vendor-image backfill for now (re-run this script after defectdojo/10-install.sh)"
 else
     log "importing and promoting authentik's own vendor images"
-    (cd ../registry && ./import-and-promote-vendor-images.sh idp)
+    # Not fatal on a non-zero exit: import-and-promote-vendor-images.sh
+    # exits 1 whenever an image is rejected or errors, but that's a
+    # correct outcome (a real CVE), not a bug -- see registry/10-
+    # install.sh's own equivalent comment, where this was hit live on
+    # Harbor's own bootstrap-version images. The repoint-check right
+    # below already tolerates "not promoted yet" on its own.
+    (cd ../registry && ./import-and-promote-vendor-images.sh idp) || log "some of authentik's own vendor images were rejected or errored (see above) -- not fatal, repoint will simply stay on the current image set for whatever didn't make it into trusted"
 
 # Checked against the actual running containers' images, not the .env
 # file's text — same reasoning as Harbor's and Vault's own equivalent

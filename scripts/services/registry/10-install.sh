@@ -701,7 +701,18 @@ if ! container_exists "defectdojo"; then
     log "defectdojo not yet deployed — skipping harbor's own vendor-image self-promotion for now (re-run this script after defectdojo/10-install.sh)"
 else
     log "importing and promoting harbor's own vendor images"
-    ./import-and-promote-vendor-images.sh harbor
+    # Not fatal on a non-zero exit here: import-and-promote-vendor-
+    # images.sh exits 1 whenever ANY image gets rejected or errors, but a
+    # rejection is a CORRECT outcome, not a bug -- confirmed live on the
+    # v2.14.4 bootstrap version, where genuine CVEs (e.g. CVE-2024-6119
+    # in OpenSSL) correctly rejected several images. Aborting the whole
+    # script here would skip the repoint-check logic right below, which
+    # is already explicitly designed to tolerate "not everything made it
+    # into trusted yet" (see its own comment) -- Harbor itself is already
+    # up and running directly from upstream regardless of whether this
+    # self-promotion succeeds, so this step failing shouldn't be treated
+    # as this whole script failing.
+    ./import-and-promote-vendor-images.sh harbor || log "some of harbor's own vendor images were rejected or errored (see above) -- not fatal, repoint will simply stay on the current image set for whatever didn't make it into trusted"
 
     # Checked against the RUNNING containers' actual images, not the compose
     # file's text — confirmed live that these can disagree: a prior run can
