@@ -1726,6 +1726,25 @@ own rendered login page through the exact same LAN path a real browser
 uses, and Vault's real `auth_url` now shows a port-less
 `authorization_endpoint`.
 
+**Closing the bootstrap-order gap, found by an actual full destroy+recreate
+(not a config regression):** this repo's own dependency order deploys
+Vault and Harbor *before* idp (Vault -> Harbor -> one-time backfill -> idp
+-> DefectDojo), which means on a from-scratch rebuild, `vault/10-install.sh`
+and `registry/10-install.sh` both run their own SSO-wiring step before any
+`idp/20-provision-oidc.sh` credential exists in Vault yet — each correctly,
+gracefully skips itself (logs `"...hasn't run — skipping SSO wiring"`)
+rather than erroring, so the rebuild still completes cleanly, just without
+SSO wired for either. Nothing re-ran them afterward, so a genuinely clean
+rebuild silently ended up with Vault unreachable via its SSO redirect port
+and Harbor stuck on `db_auth`, discovered only by a human trying to log in
+post-rebuild. `idp/10-install.sh` now closes this loop itself: after its
+own deploy, it runs `20-provision-oidc.sh`, then re-invokes
+`vault/10-install.sh` and `registry/10-install.sh` directly (both fully
+idempotent — every other step in them finds its own prior work done and
+skips it, so this only ever performs the SSO wiring step that was
+previously skipped). This is why idp's own deploy now always takes
+noticeably longer than just standing up Authentik itself.
+
 - **DefectDojo: not wired, and can't be with this build.** The original
   plan assumed `DD_SOCIAL_AUTH_OIDC_*` settings (python-social-auth) would
   exist, based on older public DefectDojo documentation. Confirmed by

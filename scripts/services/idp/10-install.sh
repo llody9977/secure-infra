@@ -580,4 +580,22 @@ else
     done
 fi
 
+log "provisioning harbor/defectdojo/vault OIDC applications in authentik (idempotent, safe to re-run)"
+./20-provision-oidc.sh
+
+# vault and harbor both deploy BEFORE idp in this repo's own bootstrap
+# order (vault -> harbor -> backfill -> idp -> defectdojo), so on a clean
+# destroy+recreate their own SSO wiring steps run before any OIDC
+# credential exists in vault and correctly, gracefully skip themselves
+# (see "no vault-oidc/harbor-oidc credential in vault yet" in each
+# script). Re-running them here, now that 20-provision-oidc.sh has just
+# written those credentials, closes that loop without needing a human to
+# separately notice and re-trigger either deploy by hand -- both scripts
+# are already fully idempotent (every other step finds its own prior work
+# done and skips it), so this only ever performs the SSO wiring that was
+# previously skipped, never repeats real work.
+log "re-running vault's and harbor's own install scripts so they can pick up the oidc credentials just provisioned and complete their sso wiring"
+(cd ../vault && ./10-install.sh)
+(cd ../registry && ./10-install.sh)
+
 log "done. UI: https://${IDP_FQDN}:9443 (akadmin / bootstrap password+token in Vault at secret/data/idp/admin-creds, and in /root/idp-bootstrap-{password,token} inside '$IDP_CONTAINER', 600, root-only, never committed)"
