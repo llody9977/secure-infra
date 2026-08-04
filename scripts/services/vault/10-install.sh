@@ -548,6 +548,20 @@ else
     if [ "$RUNNING_IMAGE" = "${REGISTRY_FQDN}/trusted/vault:${VAULT_VERSION}" ]; then
         log "vault's own container already runs from trusted, skipping repoint"
     else
+        # A container not yet running from trusted doesn't mean trusted
+        # actually HAS the image to repoint to -- confirmed live on
+        # Harbor's own equivalent bug: self-promotion above can
+        # legitimately reject/error (a real CVE, correct behavior) and
+        # leave trusted without this image at all, and attempting the
+        # repoint anyway tears down the running container trying to pull
+        # a reference that doesn't exist yet.
+        HARBOR_ADMIN_PASSWORD="$(incus exec "$REGISTRY_CONTAINER" -- cat /root/harbor-admin-password)"
+        VAULT_TRUSTED_CODE="$(incus exec "$REGISTRY_CONTAINER" -- curl -sk -o /dev/null -w '%{http_code}' \
+            -u "admin:${HARBOR_ADMIN_PASSWORD}" \
+            "https://${REGISTRY_FQDN}/api/v2.0/projects/trusted/repositories/vault/artifacts/${VAULT_VERSION}")"
+        if [ "$VAULT_TRUSTED_CODE" != "200" ]; then
+            log "trusted doesn't have vault's own image yet — skipping repoint for now (re-run this script once it's been promoted)"
+        else
         log "repointing vault's own compose file to pull from trusted"
         incus exec "$VAULT_CONTAINER" -- sed -i \
             "s|image: hashicorp/vault:${VAULT_VERSION}|image: ${REGISTRY_FQDN}/trusted/vault:${VAULT_VERSION}|" \
@@ -573,6 +587,7 @@ else
             sleep 2
         done
         ensure_unsealed
+        fi
     fi
 fi
 

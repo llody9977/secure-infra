@@ -287,6 +287,30 @@ log "checking whether authentik's containers are already running from trusted ($
 if [ "${IDP_RUNNING_FROM_TRUSTED:-0}" -eq "$IDP_IMAGE_COUNT" ]; then
     log "authentik's containers already run from trusted, skipping repoint"
 else
+    # A container not yet running from trusted doesn't mean trusted
+    # actually HAS every image needed to repoint to -- confirmed live on
+    # Harbor's own equivalent bug: self-promotion above can legitimately
+    # reject/error (a real CVE, correct behavior) for some images, and
+    # attempting the repoint anyway tries to pull references that don't
+    # exist in trusted, tearing the running stack down for nothing.
+    HARBOR_ADMIN_PASSWORD="$(incus exec registry -- cat /root/harbor-admin-password)"
+    IDP_TRUSTED_COUNT=0
+    for entry in $VENDOR_IMAGES; do
+        entry_service="${entry%%:*}"
+        [ "$entry_service" = "idp" ] || continue
+        rest="${entry#*:}"
+        image_name="${rest%%:*}"
+        upstream_ref="${rest#*:}"
+        tag="${upstream_ref##*:}"
+        code="$(incus exec registry -- curl -sk -o /dev/null -w '%{http_code}' \
+            -u "admin:${HARBOR_ADMIN_PASSWORD}" \
+            "https://${REGISTRY_FQDN}/api/v2.0/projects/trusted/repositories/${image_name}/artifacts/${tag}")"
+        [ "$code" = "200" ] && IDP_TRUSTED_COUNT=$((IDP_TRUSTED_COUNT + 1))
+    done
+    log "checking whether trusted actually has all of authentik's own images yet (${IDP_TRUSTED_COUNT}/${IDP_IMAGE_COUNT})"
+    if [ "$IDP_TRUSTED_COUNT" -ne "$IDP_IMAGE_COUNT" ]; then
+        log "trusted doesn't have all of authentik's own images yet — skipping repoint for now (re-run this script once every image has been promoted)"
+    else
     log "repointing authentik's own .env to pull from trusted"
     VAULT_ADDRESS_FOR_BACKFILL="$(resolve_host_ip vault)"
     VAULT_URL_FOR_BACKFILL="https://${VAULT_ADDRESS_FOR_BACKFILL}:8200"
@@ -334,6 +358,7 @@ else
         [ "$code" = "200" ] && break
         sleep 5
     done
+    fi
     fi
 fi
 

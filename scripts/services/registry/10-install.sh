@@ -729,6 +729,36 @@ else
     if [ "${RUNNING_FROM_TRUSTED:-0}" -eq "$HARBOR_IMAGE_COUNT" ]; then
         log "harbor's containers already run from trusted, skipping repoint"
     else
+        # A container not yet running from trusted doesn't mean trusted
+        # actually HAS everything needed to repoint to -- confirmed live:
+        # self-promotion above only rejected/errored on a bootstrap
+        # version with real CVEs (correct behavior, see the comment on
+        # that step), leaving `trusted` with 0 of harbor's own images.
+        # Attempting the repoint anyway rewrote the compose file and
+        # tried to pull references that don't exist in trusted at all,
+        # tearing Harbor's own running stack down ("Interrupted" on every
+        # other service) for nothing. Checking Harbor's own API for each
+        # image first — only actually repointing once every single one
+        # genuinely exists in trusted, matching the exact same
+        # already_promoted() check import-and-promote-vendor-images.sh
+        # already does before ever attempting a promotion.
+        HARBOR_TRUSTED_COUNT=0
+        for entry in $VENDOR_IMAGES; do
+            entry_service="${entry%%:*}"
+            [ "$entry_service" = "harbor" ] || continue
+            rest="${entry#*:}"
+            image_name="${rest%%:*}"
+            upstream_ref="${rest#*:}"
+            tag="${upstream_ref##*:}"
+            code="$(incus exec "$REGISTRY_CONTAINER" -- curl -sk -o /dev/null -w '%{http_code}' \
+                -u "admin:${HARBOR_ADMIN_PASSWORD}" \
+                "https://${REGISTRY_FQDN}/api/v2.0/projects/trusted/repositories/${image_name}/artifacts/${tag}")"
+            [ "$code" = "200" ] && HARBOR_TRUSTED_COUNT=$((HARBOR_TRUSTED_COUNT + 1))
+        done
+        log "checking whether trusted actually has all of harbor's own images yet (${HARBOR_TRUSTED_COUNT}/${HARBOR_IMAGE_COUNT})"
+        if [ "$HARBOR_TRUSTED_COUNT" -ne "$HARBOR_IMAGE_COUNT" ]; then
+            log "trusted doesn't have all of harbor's own images yet — skipping repoint for now (re-run this script once every image has been promoted, e.g. after upgrading past whatever caused a rejection above)"
+        else
         log "repointing harbor's own compose file to pull from trusted"
         PULL_TRUSTED_JSON="$(curl -s "${VAULT_URL}/v1/secret/data/registry/robot-pull-trusted" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
         PULL_TRUSTED_NAME="$(echo "$PULL_TRUSTED_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["name"])')"
@@ -767,6 +797,7 @@ else
             [ "$code" = "200" ] && break
             sleep 3
         done
+        fi
     fi
 fi
 
