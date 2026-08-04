@@ -1656,7 +1656,11 @@ suffix would break that everywhere it's used). Instead,
 table that only `import-vendor-image.sh` — the one place that actually
 pulls from upstream — consults: if a pinned digest exists for the target
 name:tag, the actual upstream reference passed to skopeo becomes
-`name:tag@digest`, which is self-verifying (content-addressed, so a
+`name@digest` (digest REPLACES the tag, not alongside it — confirmed
+live that skopeo's `docker://` transport rejects a reference carrying
+both: "Docker references with both a tag and digest are currently not
+supported", even though `name:tag@digest` is valid Docker/OCI reference
+syntax in general), which is self-verifying (content-addressed, so a
 mismatch fails the pull outright rather than silently accepting whatever
 the tag currently resolves to). Not fatal if a freshly-bumped version
 has no pinned digest yet — falls back to a plain tag pull with a clear
