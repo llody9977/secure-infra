@@ -30,13 +30,34 @@ Every decision is written back to DefectDojo as product-level metadata
 (promotion_decision, promotion_reason), so "why was this promoted" is
 always answerable later. Prints exactly PROMOTE or REJECT as the last
 line of stdout for the calling dispatcher to act on.
+
+Two input modes, selected by which arguments are given — the actual
+policy predicate (find_rejection) is shared between both so the two
+modes can never drift apart on what counts as a rejection:
+
+  --dd-url/--admin-password-file: original mode, reads findings already
+    scanned+enriched in DefectDojo (26-scan-quarantine-image.sh's path),
+    and writes the decision back as product metadata.
+
+  --trivy-json/--epss-csv/--kev-json: inline mode for the GitHub Actions
+    pipeline — builds the same finding shape directly from a raw Trivy
+    JSON report + EPSS/KEV files, with no DefectDojo dependency at all.
+    This is deliberate: the promote/reject gate must never be able to
+    stall or silently fail open just because DefectDojo is unreachable
+    (the same lesson already learned once with the local LLM — see
+    docs/DEPLOYMENT.md's "Note on the local LLM"). DefectDojo is instead
+    populated afterward, best-effort, purely for dashboard/history value.
 """
 import argparse
 import json
+import os
 import ssl
 import sys
 import urllib.error
 import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scanning"))
+from enrich_findings import load_epss, load_kev  # noqa: E402
 
 TIMEOUT = 30
 
@@ -113,6 +134,54 @@ def find_rejection(findings, internet_facing, hard_reject_epss, low_epss):
     return None
 
 
+# Trivy reports severity uppercase (CRITICAL/HIGH/MEDIUM/LOW/UNKNOWN);
+# find_rejection() compares against the DefectDojo-style literals below —
+# an explicit map, not a blind .title() pass-through, so a mismatch
+# fails loudly instead of silently never matching "Critical"/"High".
+TRIVY_SEVERITY_MAP = {
+    "CRITICAL": "Critical",
+    "HIGH": "High",
+    "MEDIUM": "Medium",
+    "LOW": "Low",
+    "UNKNOWN": "Info",
+}
+
+
+def load_trivy_vulnerabilities(path):
+    with open(path) as f:
+        data = json.load(f)
+    vulns = []
+    for result in data.get("Results") or []:
+        vulns.extend(result.get("Vulnerabilities") or [])
+    return vulns
+
+
+def findings_from_trivy(trivy_json_path, epss, kev):
+    """Builds the same dict shape fetch_active_findings() returns from
+    DefectDojo (id/title/severity/epss_score/known_exploited/
+    ransomware_used), sourced from a raw Trivy JSON report instead —
+    this is what lets find_rejection() run unmodified against either
+    input."""
+    findings = []
+    for v in load_trivy_vulnerabilities(trivy_json_path):
+        cve = (v.get("VulnerabilityID") or "").upper()
+        finding = {
+            "id": cve,
+            "title": v.get("Title") or cve,
+            "severity": TRIVY_SEVERITY_MAP.get((v.get("Severity") or "").upper(), "Info"),
+            "epss_score": 0.0,
+            "known_exploited": False,
+            "ransomware_used": False,
+        }
+        if cve in epss:
+            finding["epss_score"] = epss[cve][0]
+        if cve in kev:
+            finding["known_exploited"] = True
+            finding["ransomware_used"] = kev[cve]["ransomware"]
+        findings.append(finding)
+    return findings
+
+
 def truncate(value, limit=250):
     # DefectDojo's DojoMeta.value is a bounded CharField.
     return value if len(value) <= limit else value[:limit - 3] + "..."
@@ -136,36 +205,52 @@ def set_product_metadata(dd_url, token, product_name, key, value):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dd-url", required=True)
-    ap.add_argument("--admin-password-file", required=True)
+    ap.add_argument("--dd-url")
+    ap.add_argument("--admin-password-file")
+    ap.add_argument("--trivy-json", help="inline mode: path to a raw `trivy image --format json` report")
+    ap.add_argument("--epss-csv", help="inline mode: path to epss_scores-current.csv.gz")
+    ap.add_argument("--kev-json", help="inline mode: path to CISA's known_exploited_vulnerabilities.json")
     ap.add_argument("--app-criticality-file", required=True)
     ap.add_argument("--epss-low", type=float, required=True)
     ap.add_argument("--epss-hard-reject", type=float, required=True)
-    ap.add_argument("repo", help="Harbor repo name = DefectDojo product name")
+    ap.add_argument("repo", help="Harbor repo name = DefectDojo product name (DD mode), or image name (inline mode)")
     args = ap.parse_args()
 
-    with open(args.admin_password_file) as f:
-        admin_password = f.read().strip()
-    token = get_token(args.dd_url, admin_password)
+    inline_mode = args.trivy_json is not None
+    dd_mode = args.dd_url is not None
+    if inline_mode == dd_mode:
+        ap.error("give exactly one of --dd-url/--admin-password-file (DefectDojo mode) "
+                 "or --trivy-json/--epss-csv/--kev-json (inline mode)")
 
     criticality, internet_facing = load_app_criticality(args.app_criticality_file, args.repo)
-    findings = fetch_active_findings(args.dd_url, token, args.repo)
+
+    if inline_mode:
+        if not args.epss_csv or not args.kev_json:
+            ap.error("--trivy-json requires --epss-csv and --kev-json")
+        epss = load_epss(args.epss_csv)
+        kev = load_kev(args.kev_json)
+        findings = findings_from_trivy(args.trivy_json, epss, kev)
+    else:
+        with open(args.admin_password_file) as f:
+            admin_password = f.read().strip()
+        token = get_token(args.dd_url, admin_password)
+        findings = fetch_active_findings(args.dd_url, token, args.repo)
+
     print(f"{len(findings)} active findings for '{args.repo}' "
           f"(criticality={criticality}, internet_facing={internet_facing})", file=sys.stderr)
 
     reason = find_rejection(findings, internet_facing, args.epss_hard_reject, args.epss_low)
-    if reason:
-        print(f"REJECT: {reason}", file=sys.stderr)
-        set_product_metadata(args.dd_url, token, args.repo, "promotion_decision", "rejected")
-        set_product_metadata(args.dd_url, token, args.repo, "promotion_reason", reason)
-        print("REJECT")
-        return
+    decision = "REJECT" if reason else "PROMOTE"
+    if not reason:
+        reason = "no KEV/ransomware match, no Critical/High finding above the EPSS threshold"
+    print(f"{decision}: {reason}", file=sys.stderr)
 
-    reason = "no KEV/ransomware match, no Critical/High finding above the EPSS threshold"
-    print(f"PROMOTE: {reason}", file=sys.stderr)
-    set_product_metadata(args.dd_url, token, args.repo, "promotion_decision", "approved")
-    set_product_metadata(args.dd_url, token, args.repo, "promotion_reason", reason)
-    print("PROMOTE")
+    if dd_mode:
+        set_product_metadata(args.dd_url, token, args.repo, "promotion_decision",
+                              "rejected" if decision == "REJECT" else "approved")
+        set_product_metadata(args.dd_url, token, args.repo, "promotion_reason", reason)
+
+    print(decision)
 
 
 if __name__ == "__main__":

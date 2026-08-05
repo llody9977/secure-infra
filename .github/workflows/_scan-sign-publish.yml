@@ -1,0 +1,160 @@
+name: _scan-sign-publish
+
+# Reusable workflow: the GHCR replacement for Harbor's whole
+# quarantine->trusted pipeline for a single image. Pull -> scan -> decide
+# -> (if PROMOTE) keyless-sign + SBOM-attest + push to GHCR, in that
+# strict order.
+#
+# NAMED INVARIANT, do not disturb: nothing is ever pushed to GHCR before
+# the promote/reject decision is made. REJECT means the image is never
+# published at all -- this is a real improvement over Harbor's model,
+# where a rejected image still sat visibly in the `quarantine` project
+# until reject-image.sh ran. Don't add a step before "Evaluate
+# promote/reject" that pushes or caches the image anywhere public.
+#
+# The promote/reject decision itself runs entirely inline against a raw
+# Trivy JSON report -- no DefectDojo dependency at all (see
+# scripts/services/registry/30-evaluate-promotion.py's own module
+# docstring). DefectDojo is populated afterward, separately, by a
+# self-hosted-runner job that can reach it -- see
+# docs/DEPLOYMENT.md's promotion-pipeline note for why that split
+# exists (DefectDojo being unreachable must never block a promotion
+# decision, the same lesson already learned once with the local LLM).
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: "Bare image name, used as the GHCR package name (e.g. 'vault')"
+        required: true
+        type: string
+      upstream-ref:
+        description: "Full upstream reference to pull+scan (e.g. 'hashicorp/vault:2.0.3')"
+        required: true
+        type: string
+      tag:
+        description: "Tag to publish under in GHCR (usually the upstream version)"
+        required: true
+        type: string
+      epss-kev-artifact:
+        description: "Name of the workflow artifact holding epss_scores-current.csv.gz + known_exploited_vulnerabilities.json, fetched once by the driver workflow"
+        required: true
+        type: string
+    outputs:
+      decision:
+        value: ${{ jobs.scan-sign-publish.outputs.decision }}
+      digest:
+        value: ${{ jobs.scan-sign-publish.outputs.digest }}
+
+jobs:
+  scan-sign-publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      decision: ${{ steps.evaluate.outputs.decision }}
+      digest: ${{ steps.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install trivy, skopeo, cosign, syft
+        run: .github/scripts/install-tools.sh
+
+      - name: Download shared EPSS/KEV data
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.epss-kev-artifact }}
+
+      - name: Scan upstream image with trivy
+        run: |
+          set -euo pipefail
+          trivy image --format json --output trivy-report.json "${{ inputs.upstream-ref }}"
+
+      - name: Evaluate promote/reject
+        id: evaluate
+        run: |
+          set -euo pipefail
+          EPSS_LOW="$(grep -oP 'PROMOTION_EPSS_LOW="\K[^"]+' config/scanning.env)"
+          EPSS_HARD_REJECT="$(grep -oP 'PROMOTION_EPSS_HARD_REJECT="\K[^"]+' config/scanning.env)"
+          DECISION="$(python3 scripts/services/registry/30-evaluate-promotion.py \
+            --trivy-json trivy-report.json \
+            --epss-csv epss_scores-current.csv.gz \
+            --kev-json known_exploited_vulnerabilities.json \
+            --app-criticality-file config/app_criticality.env \
+            --epss-low "$EPSS_LOW" \
+            --epss-hard-reject "$EPSS_HARD_REJECT" \
+            "${{ inputs.image-name }}" | tail -1)"
+          echo "decision=${DECISION}" >> "$GITHUB_OUTPUT"
+          echo "**${{ inputs.image-name }}:${{ inputs.tag }}**: ${DECISION}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload trivy report (audit trail regardless of decision)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report-${{ inputs.image-name }}-${{ inputs.tag }}
+          path: trivy-report.json
+          retention-days: 30
+
+      - name: Check tag immutability
+        if: steps.evaluate.outputs.decision == 'PROMOTE'
+        id: immutable
+        run: |
+          set -euo pipefail
+          SOURCE_DIGEST="$(skopeo inspect --format '{{.Digest}}' "docker://${{ inputs.upstream-ref }}")"
+          echo "source_digest=${SOURCE_DIGEST}" >> "$GITHUB_OUTPUT"
+          .github/scripts/check-tag-immutable.sh \
+            "ghcr.io/${{ github.repository }}/${{ inputs.image-name }}:${{ inputs.tag }}" \
+            "$SOURCE_DIGEST"
+
+      - name: Push to GHCR
+        if: steps.evaluate.outputs.decision == 'PROMOTE'
+        id: publish
+        run: |
+          set -euo pipefail
+          GHCR_REF="ghcr.io/${{ github.repository }}/${{ inputs.image-name }}:${{ inputs.tag }}"
+          skopeo copy \
+            --dest-creds "${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}" \
+            "docker://${{ inputs.upstream-ref }}" "docker://${GHCR_REF}"
+          DIGEST="$(skopeo inspect --format '{{.Digest}}' --creds "${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}" "docker://${GHCR_REF}")"
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "pushed ${GHCR_REF}@${DIGEST}"
+
+      - name: Sign + SBOM-attest (keyless)
+        if: steps.evaluate.outputs.decision == 'PROMOTE'
+        env:
+          COSIGN_REGISTRY_USERNAME: ${{ github.actor }}
+          COSIGN_REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.GITHUB_TOKEN }}" | cosign login ghcr.io -u "${{ github.actor }}" --password-stdin
+          GHCR_REF="ghcr.io/${{ github.repository }}/${{ inputs.image-name }}@${{ steps.publish.outputs.digest }}"
+          .github/scripts/sign-and-attest-keyless.sh "$GHCR_REF"
+
+      - name: Verify the signature we just made (sanity check)
+        if: steps.evaluate.outputs.decision == 'PROMOTE'
+        run: |
+          set -euo pipefail
+          source config/cosign.env
+          source scripts/services/lib.sh
+          GHCR_REF="ghcr.io/${{ github.repository }}/${{ inputs.image-name }}@${{ steps.publish.outputs.digest }}"
+          verify_keyless_signature "" "$GHCR_REF"
+          echo "verified: ${GHCR_REF}"
+
+      - name: Set package visibility to public
+        if: steps.evaluate.outputs.decision == 'PROMOTE'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Best-effort: GHCR packages default to private even when
+          # pushed from a public repo, and it's not yet confirmed
+          # whether the ambient GITHUB_TOKEN has enough scope for this
+          # specific admin-level call (untested until the first real
+          # run). Never fail the job over this -- fall back to a
+          # documented manual toggle (package Settings -> Change
+          # visibility) if it's rejected.
+          PACKAGE_PATH="secure-infra%2F${{ inputs.image-name }}"
+          if ! gh api --method PATCH "/user/packages/container/${PACKAGE_PATH}/visibility" -f visibility=public; then
+            echo "::warning::could not set ${{ inputs.image-name }} package visibility to public via API -- set it manually under the package's own Settings"
+          fi

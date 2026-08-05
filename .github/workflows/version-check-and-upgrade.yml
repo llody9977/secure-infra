@@ -89,6 +89,7 @@ jobs:
     runs-on: [self-hosted, cicd-trusted]
     permissions:
       contents: write
+      pull-requests: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -164,15 +165,31 @@ jobs:
 
           echo "changed=${CHANGED}" >> "$GITHUB_OUTPUT"
 
-      - name: Commit and push the version bump
+      - name: Commit the version bump via a PR and merge it
+        # main is branch-protected (no direct pushes, even for this
+        # token) -- push to a throwaway branch, open a PR, and merge it
+        # immediately (required_approving_review_count is 0 specifically
+        # so a solo-maintained repo's own automation can still self-merge
+        # without a second human reviewer; the PR still exists so this
+        # change has a normal, visible diff/history like everything else).
         if: steps.version_bump.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          BRANCH="bump-${{ inputs.service }}-${{ inputs.target_version }}-${{ github.run_id }}"
+          git checkout -b "$BRANCH"
           git add -A
           git commit -m "Bump ${{ inputs.service }} to ${{ inputs.target_version }} (via version-check-and-upgrade.yml)"
-          git push origin main
+          git push origin "$BRANCH"
+          gh pr create --base main --head "$BRANCH" \
+            --title "Bump ${{ inputs.service }} to ${{ inputs.target_version }}" \
+            --body "Automated version bump, triggered by workflow_dispatch run ${{ github.run_id }}."
+          gh pr merge "$BRANCH" --squash --delete-branch
+          git checkout main
+          git pull --ff-only origin main
 
       - name: Trigger the actual deploy over SSH
         env:
