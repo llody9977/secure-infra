@@ -1856,6 +1856,51 @@ own rendered login page through the exact same LAN path a real browser
 uses, and Vault's real `auth_url` now shows a port-less
 `authorization_endpoint`.
 
+**A real, previously-invisible gap found only by actually logging into
+Harbor via SSO in a real browser, not any API-level check**: every
+earlier verification of Harbor's OIDC wiring (discovery fetch, real
+`/system/oidc/ping`, generating a redirect, even a full manual `curl`
+replay of the CSRF-protected login POST) confirmed the *authentication*
+half works — but never checked what the logged-in user could actually
+*see*. Logging in via SSO as akadmin showed 0 projects and no
+Administration menu at all. Root cause, found in two layers:
+
+- Harbor's OIDC auto-onboarding (`oidc_auto_onboard`) creates a brand
+  new, completely unprivileged Harbor user on first SSO login — it is
+  never automatically a member of any project, let alone SysAdmin.
+  Harbor has a dedicated `oidc_admin_group` setting for exactly this
+  (auto-grant SysAdmin to logins whose token includes a given group),
+  but setting it alone did **nothing**, silently — no error, no log
+  line, just never matched. The actual second setting required is
+  `oidc_groups_claim`, which tells Harbor which claim key in the token
+  holds the group list at all (`"groups"` here — confirmed Authentik's
+  stock `profile` scope mapping, already requested, already returns this
+  for free: `"groups": [group.name for group in
+  request.user.groups.all()]`, no separate Authentik-side mapping
+  needed). Both settings are required together; Harbor's own API gives
+  no indication either is missing.
+- Even with both settings correct, an **already-onboarded** user's
+  privilege never changes on a later login — confirmed live, logging
+  out and back in (even a fully fresh Authentik + Harbor session, both
+  logged out first) left the same unprivileged user untouched. Harbor
+  only evaluates `oidc_admin_group`/`oidc_groups_claim` at the moment of
+  auto-onboarding a brand-new user record, not on every login. The fix
+  is deleting the stuck user so the next login re-provisions fresh —
+  `registry/10-install.sh` now does this automatically for any
+  OIDC-onboarded user still `sysadmin_flag=false`, every run, since in
+  this single-admin homelab every real OIDC login is expected to end up
+  in `authentik Admins`.
+- A **third** real bug surfaced doing this deletion live: a browser still
+  holding a session cookie for the just-deleted user crashed Harbor's
+  own session lookup with a bare `500` (confirmed via `harbor-core`'s own
+  log: `"user admin@home.arap not found"`) instead of a clean `401` —
+  and nginx's `auth_request`-based SSO auto-redirect (see above) only
+  maps `401` to the redirect, so the `500` reached the browser as a
+  broken page instead of bouncing back to login. Fixed by flushing
+  Harbor's Redis-backed session store whenever a stuck user gets
+  deleted — safe: this only logs out active web-UI sessions, entirely
+  separate from robot/AppRole/API credentials.
+
 **Closing the bootstrap-order gap, found by an actual full destroy+recreate
 (not a config regression):** this repo's own dependency order deploys
 Vault and Harbor *before* idp (Vault -> Harbor -> one-time backfill -> idp

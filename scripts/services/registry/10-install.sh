@@ -1119,6 +1119,94 @@ print(json.dumps({
         log "harbor's SSO is now wired to authentik — local admin login still works as break-glass"
     fi
 
+    # oidc_admin_group + oidc_groups_claim: the other half of making SSO
+    # actually usable, not just reachable. Harbor's OIDC auto-onboarding
+    # (oidc_auto_onboard above) creates a brand new, completely
+    # unprivileged Harbor user on first SSO login -- confirmed live
+    # logging in via SSO as akadmin: 0 projects visible, no
+    # Administration menu at all, since quarantine/trusted are private
+    # projects this new user was never made a member of. Two DISTINCT
+    # settings are both required, confirmed the hard way:
+    #   - oidc_groups_claim tells Harbor which claim key in the token
+    #     actually holds the group list ("groups") -- without this, Harbor
+    #     never looks for group membership at all, and setting
+    #     oidc_admin_group alone silently does nothing (no error anywhere,
+    #     it just never matches).
+    #   - oidc_admin_group is the group name that grants SysAdmin to any
+    #     SSO login whose groups claim includes it.
+    # Authentik's stock "profile" scope mapping (already requested -- see
+    # oidc_scope above) already includes a "groups" claim for free
+    # (confirmed live: its expression literally returns
+    # `"groups": [group.name for group in request.user.groups.all()]`,
+    # no separate Authentik-side mapping to add). "authentik Admins" is
+    # Authentik's own built-in superuser group -- akadmin is already a
+    # member by default, so this needs no new Authentik-side group
+    # either. Both checked and reapplied on every run (unlike the
+    # auth_mode wiring above, which only runs once) since it's cheap and
+    # these exact settings are what was actually missing live.
+    CURRENT_ADMIN_GROUP_JSON="$(incus exec "$REGISTRY_CONTAINER" -- curl -sk -u "admin:${HARBOR_ADMIN_PASSWORD}" \
+        "https://${REGISTRY_FQDN}/api/v2.0/configurations")"
+    CURRENT_ADMIN_GROUP="$(echo "$CURRENT_ADMIN_GROUP_JSON" | python3 -c 'import json,sys
+try:
+    print(json.load(sys.stdin)["oidc_admin_group"]["value"])
+except Exception:
+    print("")' 2>/dev/null || true)"
+    CURRENT_GROUPS_CLAIM="$(echo "$CURRENT_ADMIN_GROUP_JSON" | python3 -c 'import json,sys
+try:
+    print(json.load(sys.stdin)["oidc_groups_claim"]["value"])
+except Exception:
+    print("")' 2>/dev/null || true)"
+    if [ "$CURRENT_ADMIN_GROUP" = "authentik Admins" ] && [ "$CURRENT_GROUPS_CLAIM" = "groups" ]; then
+        log "harbor's oidc_admin_group/oidc_groups_claim are already set correctly, skipping"
+    else
+        log "mapping authentik's 'authentik Admins' group to harbor's SysAdmin role for SSO logins"
+        incus exec "$REGISTRY_CONTAINER" -- curl -sk -f -u "admin:${HARBOR_ADMIN_PASSWORD}" \
+            -X PUT "https://${REGISTRY_FQDN}/api/v2.0/configurations" \
+            -H 'Content-Type: application/json' \
+            -d '{"oidc_admin_group": "authentik Admins", "oidc_groups_claim": "groups"}'
+    fi
+
+    # Harbor only evaluates oidc_admin_group/oidc_groups_claim at first-
+    # time auto-onboarding, not on every login -- confirmed live: an
+    # already-onboarded user's sysadmin status never changes on
+    # subsequent logins even after fixing the config above, no matter how
+    # many times you log out and back in. Any OIDC-onboarded user that's
+    # still unprivileged (sysadmin_flag=false) therefore predates this
+    # config being correct and is permanently stuck -- deleting it is
+    # exactly what re-onboarding needs, since the very next SSO login
+    # creates a brand new user record and evaluates the (now-correct)
+    # group mapping fresh. Safe in this single-admin homelab: every OIDC-
+    # onboarded Harbor user is expected to be a member of "authentik
+    # Admins" (there's no notion here of an SSO user with intentionally
+    # restricted access), so an unprivileged onboarded user is always a
+    # bug to fix, never a deliberate state to preserve.
+    STUCK_OIDC_USER_IDS="$(incus exec "$REGISTRY_CONTAINER" -- curl -sk -u "admin:${HARBOR_ADMIN_PASSWORD}" \
+        "https://${REGISTRY_FQDN}/api/v2.0/users?page_size=100" \
+        | python3 -c "
+import json,sys
+for u in json.load(sys.stdin):
+    if u.get('comment') == 'Onboarded via OIDC provider' and not u.get('sysadmin_flag'):
+        print(u['user_id'])
+")"
+    for stuck_id in $STUCK_OIDC_USER_IDS; do
+        log "deleting unprivileged OIDC-onboarded harbor user ${stuck_id} so its next SSO login re-provisions with the correct group mapping"
+        incus exec "$REGISTRY_CONTAINER" -- curl -sk -f -u "admin:${HARBOR_ADMIN_PASSWORD}" \
+            -X DELETE "https://${REGISTRY_FQDN}/api/v2.0/users/${stuck_id}"
+    done
+    # A browser holding a session cookie for a just-deleted user crashes
+    # Harbor's own session lookup (500, not a clean 401) -- confirmed
+    # live: nginx's auth_request only maps 401 to the SSO redirect (see
+    # @sso_redirect below), so an upstream 500 propagates straight to the
+    # browser as a broken page instead. Flushing every session here
+    # (cheap -- this only logs everyone out of the web UI, nothing else:
+    # robot/AppRole/API credentials are entirely separate) means a
+    # deleted user's stale cookie fails cleanly on its next request
+    # instead of crashing the lookup.
+    if [ -n "$STUCK_OIDC_USER_IDS" ]; then
+        log "flushing harbor's session store (redis) so no browser is left holding a session for a just-deleted user"
+        incus exec "$REGISTRY_CONTAINER" -- docker exec redis redis-cli -n 0 flushdb >/dev/null
+    fi
+
     # Auto-redirect straight to Authentik when there's no existing Harbor
     # session, skipping the "choose your login method" screen entirely —
     # only added while SSO is actually wired (this whole block only runs
