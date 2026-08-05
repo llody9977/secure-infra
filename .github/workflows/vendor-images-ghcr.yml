@@ -1,0 +1,69 @@
+name: vendor-images-ghcr
+
+# Driver for the GHCR replacement of Harbor's quarantine->trusted
+# pipeline, for vendor (not built-from-source) images: parses
+# config/vendor_images.env into a matrix, fetches EPSS/KEV data ONCE for
+# the whole run (not once per image -- avoids N redundant multi-MB
+# downloads and N independent failure points), then calls
+# _scan-sign-publish.yml per image. Harbor's own component images are
+# deliberately excluded by build-vendor-matrix.py -- see its own
+# comment for why (Harbor is being decommissioned outright, not
+# migrated to run from GHCR, so nothing will ever pull them from here).
+#
+# Runs entirely on GitHub-hosted runners -- nothing in this workflow
+# needs LAN access (see docs/DEPLOYMENT.md's Harbor-decommission plan
+# for why that constraint went away once Harbor's own network-relay
+# topology stopped being the thing doing the scanning).
+on:
+  schedule:
+    - cron: "0 7 * * 1" # weekly, offset an hour from version-check-and-upgrade's own schedule
+  workflow_dispatch: {}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build vendor image matrix
+        id: matrix
+        run: |
+          set -euo pipefail
+          MATRIX="$(python3 .github/scripts/build-vendor-matrix.py config/vendor_images.env)"
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+          echo "$MATRIX" | python3 -m json.tool
+
+      - name: Fetch EPSS + KEV data once for the whole run
+        run: |
+          set -euo pipefail
+          curl -sL --max-time 60 https://epss.cyentia.com/epss_scores-current.csv.gz -o epss_scores-current.csv.gz
+          curl -s --max-time 60 https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json -o known_exploited_vulnerabilities.json
+          test -s epss_scores-current.csv.gz
+          test -s known_exploited_vulnerabilities.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: epss-kev-data-${{ github.run_id }}
+          path: |
+            epss_scores-current.csv.gz
+            known_exploited_vulnerabilities.json
+          retention-days: 1
+
+  publish:
+    needs: prepare
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    uses: ./.github/workflows/_scan-sign-publish.yml
+    with:
+      image-name: ${{ matrix.image-name }}
+      upstream-ref: ${{ matrix.upstream-ref }}
+      tag: ${{ matrix.tag }}
+      epss-kev-artifact: epss-kev-data-${{ github.run_id }}
+    secrets: inherit

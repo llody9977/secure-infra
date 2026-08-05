@@ -202,3 +202,28 @@ install_cosign_syft() {
         "
     fi
 }
+
+# Verifies a keyless (Sigstore/Fulcio/Rekor) cosign signature + SBOM
+# attestation for an image, against this repo's centralized identity/
+# issuer (config/cosign.env) -- the GHCR pipeline's replacement for
+# verifying a `--key hashivault://...` signature. Pass "" for container
+# to run directly on the calling host (a GitHub Actions runner, or the
+# NUC host itself); pass a container name to run via incus exec (a
+# service container pulling its own production image straight from
+# GHCR). Assumes cosign is already installed wherever this runs
+# (install_cosign_syft / .github/scripts/install-tools.sh) and that the
+# caller has already sourced config/cosign.env (COSIGN_OIDC_ISSUER,
+# COSIGN_IDENTITY_REGEXP) into its own environment.
+verify_keyless_signature() {
+    local container="$1" image_ref="$2"
+    local verify_cmd verify_attest_cmd
+    verify_cmd="cosign verify --certificate-oidc-issuer '${COSIGN_OIDC_ISSUER}' --certificate-identity-regexp '${COSIGN_IDENTITY_REGEXP}' '${image_ref}'"
+    verify_attest_cmd="cosign verify-attestation --type spdxjson --certificate-oidc-issuer '${COSIGN_OIDC_ISSUER}' --certificate-identity-regexp '${COSIGN_IDENTITY_REGEXP}' '${image_ref}'"
+    if [ -n "$container" ]; then
+        incus exec "$container" -- bash -c "$verify_cmd" >/dev/null
+        incus exec "$container" -- bash -c "$verify_attest_cmd" >/dev/null
+    else
+        bash -c "$verify_cmd" >/dev/null
+        bash -c "$verify_attest_cmd" >/dev/null
+    fi
+}
