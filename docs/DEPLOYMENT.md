@@ -1759,38 +1759,70 @@ once, and asking why. Three separate, distinct findings:
   real vulnerability counts in Harbor's UI; a second run confirmed
   idempotency (0 scanned, 8 already scanned).
 
-- **"No SBOM" — a real upstream manifest-format limitation, not a bug
-  here.** Harbor's own native SBOM generation (`POST .../scan` with
-  `scan_type: sbom`) errors outright for every image in this stack:
-  `"addition SBOM isn't supported for IMAGE(manifest version 2)"`.
-  Confirmed live: every promoted artifact's `manifest_media_type` is
+- **"No SBOM" — a real upstream manifest-format limitation, not fully
+  resolved even after converting to OCI.** Harbor's own native SBOM
+  generation (`POST .../scan` with `scan_type: sbom`) errors outright
+  for every promoted image in this stack: `"addition SBOM isn't
+  supported for IMAGE(manifest version 2)"`. Confirmed live: every
+  promoted artifact's `manifest_media_type` is
   `application/vnd.docker.distribution.manifest.v2+json` (Docker
   Schema2, since that's what Docker Hub/GHCR still serve for
-  compatibility) — Harbor's native SBOM feature only supports OCI
-  manifests. Converting to OCI at import time is possible (skopeo can
-  do it) but is a real, separate change with its own blast radius, not
-  attempted here since this repo already has a working SBOM via `syft` +
-  `cosign attest` (see the cryptographic-attestation note above) —
-  Harbor's own SBOM tab staying empty is a cosmetic gap only, tracked as
-  a follow-up, not a security gap.
+  compatibility) — Harbor's native SBOM feature expects OCI manifests.
+  Tested the fix directly: `skopeo copy --format oci` genuinely converts
+  the manifest to `application/vnd.oci.image.manifest.v1+json` (confirmed
+  via the artifact API), and the initial `POST .../scan
+  {"scan_type":"sbom"}` call does then return `202` instead of failing
+  immediately — but the underlying SBOM job still fails asynchronously
+  with the exact same "manifest version 2" message even against the
+  OCI-converted artifact (also tried running a vulnerability scan first,
+  in case SBOM generation depends on scan_overview already existing — no
+  change). This means the manifest-type theory is only part of the real
+  cause; something else in this Harbor version's SBOM/Trivy-adapter
+  integration is still incompatible, not fully diagnosed. Given this
+  repo already has a working SBOM via `syft` + `cosign attest` (see the
+  cryptographic-attestation note above), not worth chasing further right
+  now — Harbor's own SBOM tab staying empty is a cosmetic gap, tracked as
+  a follow-up, not a security gap. (Test artifact used for this — a
+  throwaway `alpine:3.20` copy — was deleted afterward.)
 
 - **"Signed" showing a red X despite a real cosign signature being
-  present — permanent, and not fixable via configuration.** Confirmed by
-  checking both the `trusted` project's own metadata and every system-
-  wide configuration key for anything related to "trust", "notation",
-  "cosign", or "sign" — none exist in this Harbor version at all. This
-  UI element is a vestige of Harbor's legacy Notary-based Docker Content
-  Trust integration (long superseded industry-wide by cosign/Notation,
-  and never wired up in this repo, since cosign is the actively
-  maintained, correct choice) — there is no setting anywhere that makes
-  Harbor recognize an OCI-referrer-based cosign signature as "Signed".
-  The actual proof still exists and is independently verifiable: expand
-  an artifact's row in Harbor's UI (or query
-  `?with_accessory=true` via the API) to see the real signature +
-  attestation accessories directly — this is what every consumer in this
-  repo (`export-trusted-image.sh`, Harbor's own repoint) actually
-  verifies before ever loading an image, regardless of what this one
-  cosmetic badge shows.
+  present.** Two distinct findings here, the first correcting an earlier
+  version of this note:
+  - Harbor v2.14.4 *does* have a project-level "Deployment security"
+    toggle for Cosign (Project -> Configuration -> "Deployment security"
+    -> Cosign checkbox, "Allow only verified images to be deployed") —
+    missed originally because that check only queried the project's own
+    `metadata` field and the system-wide `/configurations` endpoint via
+    the API, neither of which surfaces this particular UI toggle.
+  - **Tested it live, carefully, and reverted it immediately**: enabling
+    it and attempting a real `skopeo` pull of `trusted/vault:2.0.3`
+    (the same mechanism `export-trusted-image.sh` uses) failed instantly
+    with `"unknown: The image is not signed by cosign"` — even though
+    that exact artifact has a genuine, valid cosign signature attached
+    and independently verifies correctly via `cosign verify` (see the
+    cryptographic-attestation note's own live test). Harbor's own
+    enforcement doesn't recognize this repo's Vault Transit-backed
+    signing as valid — almost certainly because Harbor's cosign
+    verification expects a specific trusted public key to be registered
+    with it somewhere, which this repo has never configured, rather than
+    just checking "is any cosign-shaped accessory present." **Do not
+    enable this setting without first working out how Harbor's own
+    cosign verification is supposed to learn the public key** — as
+    tested, turning it on would immediately block every real pull from
+    `trusted`, breaking every consuming service's next redeploy. Reverted
+    within the same test and confirmed the pull works normally again; no
+    other service was affected (idp, defectdojo, vault all confirmed
+    healthy throughout).
+  - The top-level "Signed" badge itself stays a red X regardless, since
+    it isn't driven by this same setting either — it's the older Notary/
+    Docker-Content-Trust indicator described in the previous version of
+    this note. The actual proof still exists and is independently
+    verifiable: expand an artifact's row in Harbor's UI (or query
+    `?with_accessory=true` via the API) to see the real signature +
+    attestation accessories directly — this is what every consumer in
+    this repo (`export-trusted-image.sh`, Harbor's own repoint) actually
+    verifies before ever loading an image, regardless of what either of
+    Harbor's own badges show.
 
 ## Note on a silent Harbor TLS cert bug (found during Authentik/OIDC work)
 
