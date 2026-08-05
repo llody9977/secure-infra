@@ -109,7 +109,7 @@ incus exec "$REGISTRY_CONTAINER" -- env \
         echo "generating sbom with syft"
         syft "registry:${TRUSTED_REF}" -o spdx-json > /tmp/sbom.spdx.json
 
-        cosign attest --predicate /tmp/sbom.spdx.json --type spdx --key "hashivault://${COSIGN_KEY_NAME}" --yes "$TRUSTED_REF"
+        cosign attest --predicate /tmp/sbom.spdx.json --type spdxjson --key "hashivault://${COSIGN_KEY_NAME}" --yes "$TRUSTED_REF"
         rm -f /tmp/sbom.spdx.json
     '
 

@@ -68,7 +68,7 @@ incus exec "$REGISTRY_CONTAINER" -- env \
         echo "$ROBOT_SECRET" | cosign login "$REGISTRY_FQDN" -u "$ROBOT_NAME" --password-stdin
 
         cosign verify --key "hashivault://${COSIGN_KEY_NAME}" "$TRUSTED_REF"
-        cosign verify-attestation --type spdx --key "hashivault://${COSIGN_KEY_NAME}" "$TRUSTED_REF" >/dev/null
+        cosign verify-attestation --type spdxjson --key "hashivault://${COSIGN_KEY_NAME}" "$TRUSTED_REF" >/dev/null
     '
 
 # docker pull + docker save + docker load (tried first) turned out

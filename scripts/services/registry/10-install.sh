@@ -546,10 +546,18 @@ fi
 # installed and direct network reachability to both Vault (mgmt's 8200
 # rule allows every zone in) and Harbor (this container IS Harbor).
 log "ensuring vault policies + AppRoles exist for cosign signing and verification"
+# A trailing wildcard on the sign path, not an exact match -- confirmed
+# live that cosign's hashivault provider actually calls
+# transit/sign/<key>/<hash-algorithm> (e.g. .../sha2-256), not bare
+# transit/sign/<key>. Vault policies are exact-path matches unless
+# wildcarded, so the exact-path version 403'd every real signing attempt
+# despite the key and AppRole both being otherwise correctly set up --
+# only surfaced by actually running cosign sign against a live artifact,
+# not by anything that merely checks the key/policy/AppRole exist.
 SIGN_POLICY_JSON="$(python3 -c "
 import json
 print(json.dumps({'policy': f'''
-path \"transit/sign/${COSIGN_KEY_NAME}\" {{
+path \"transit/sign/${COSIGN_KEY_NAME}/*\" {{
   capabilities = [\"update\"]
 }}
 path \"transit/keys/${COSIGN_KEY_NAME}\" {{
@@ -560,9 +568,23 @@ path \"transit/keys/${COSIGN_KEY_NAME}\" {{
 curl -s -X PUT "${VAULT_URL}/v1/sys/policies/acl/registry-cosign-sign" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "$SIGN_POLICY_JSON" >/dev/null
 
+# Needs transit/verify/<key>/*, not just read on transit/keys/<key> --
+# confirmed live that cosign's hashivault provider verifies via Vault's
+# own server-side transit/verify/<key>/<hash-algorithm> endpoint (Vault
+# does the actual signature check, not a locally-fetched public key), so
+# read-only access to the key's metadata alone 403's every real verify
+# attempt with a misleadingly generic "accepted signatures do not match
+# threshold, Found: 0, Expected 1" rather than an obvious permission
+# error. `update` on transit/verify/* still can't sign anything -- Vault
+# Transit's verify endpoint only ever checks a signature against the
+# key, it has no path to producing one, so this stays genuinely
+# read-only in effect even though the capability name is "update".
 VERIFY_POLICY_JSON="$(python3 -c "
 import json
 print(json.dumps({'policy': f'''
+path \"transit/verify/${COSIGN_KEY_NAME}/*\" {{
+  capabilities = [\"update\"]
+}}
 path \"transit/keys/${COSIGN_KEY_NAME}\" {{
   capabilities = [\"read\"]
 }}
@@ -940,7 +962,7 @@ else
                     export VAULT_TOKEN="$VERIFY_TOKEN"
                     echo "$PULL_TRUSTED_SECRET" | cosign login "$REGISTRY_FQDN" -u "$PULL_TRUSTED_NAME" --password-stdin
                     cosign verify --key "hashivault://${COSIGN_KEY_NAME}" "$VERIFY_REF"
-                    cosign verify-attestation --type spdx --key "hashivault://${COSIGN_KEY_NAME}" "$VERIFY_REF" >/dev/null
+                    cosign verify-attestation --type spdxjson --key "hashivault://${COSIGN_KEY_NAME}" "$VERIFY_REF" >/dev/null
                 '
         done
 
