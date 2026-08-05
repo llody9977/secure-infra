@@ -77,14 +77,25 @@ jobs:
           set -euo pipefail
           EPSS_LOW="$(grep -oP 'PROMOTION_EPSS_LOW="\K[^"]+' config/scanning.env)"
           EPSS_HARD_REJECT="$(grep -oP 'PROMOTION_EPSS_HARD_REJECT="\K[^"]+' config/scanning.env)"
+          # config/app_criticality.env is a shell-sourced APP_CRITICALITY="..."
+          # block (comments + quoting), not the plain "name:criticality:
+          # internet_facing" per-line file load_app_criticality() expects --
+          # flatten it the same way 30-evaluate-promotion.sh's own DD-mode
+          # wrapper does, rather than duplicating the parsing logic.
+          source config/app_criticality.env
+          CRITICALITY_FILE="$(mktemp)"
+          for entry in $APP_CRITICALITY; do
+              echo "$entry" >> "$CRITICALITY_FILE"
+          done
           DECISION="$(python3 scripts/services/registry/30-evaluate-promotion.py \
             --trivy-json trivy-report.json \
             --epss-csv epss_scores-current.csv.gz \
             --kev-json known_exploited_vulnerabilities.json \
-            --app-criticality-file config/app_criticality.env \
+            --app-criticality-file "$CRITICALITY_FILE" \
             --epss-low "$EPSS_LOW" \
             --epss-hard-reject "$EPSS_HARD_REJECT" \
             "${{ inputs.image-name }}" | tail -1)"
+          rm -f "$CRITICALITY_FILE"
           echo "decision=${DECISION}" >> "$GITHUB_OUTPUT"
           echo "**${{ inputs.image-name }}:${{ inputs.tag }}**: ${DECISION}" >> "$GITHUB_STEP_SUMMARY"
 
