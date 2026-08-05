@@ -1,5 +1,18 @@
 # secure-infra
 
+> **Disclaimer**: this is a personal homelab project, built and run against
+> my own home network, to learn and demonstrate how a secure CI/CD
+> supply-chain pipeline (network segmentation, image quarantine/promotion,
+> cryptographic signing, SBOM attestation, EPSS/KEV-based risk scoring) can
+> be built from scratch. It is not a commercial product, not a hosted
+> service, and not offered or supported for anyone else's production use.
+> Everything here is provided as-is, with no warranty. Vendor container
+> images republished from this repo's pipeline (Harbor, PostgreSQL, Valkey,
+> Authentik, HashiCorp Vault) remain under their own original upstream
+> licenses — in particular, the HashiCorp Vault image is licensed under the
+> Business Source License 1.1; this project is not affiliated with, and its
+> use here is not endorsed by, HashiCorp or IBM.
+
 Infrastructure-as-code for a network-segmented CI/CD pipeline: isolated
 trust zones (management, CI/CD ingestion/trusted, internal app, external
 app), each realized as an Incus-managed network with default-deny ACLs, plus
