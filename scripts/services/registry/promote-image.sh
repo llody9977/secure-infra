@@ -35,7 +35,6 @@ REGISTRY_CONTAINER="registry"
 REGISTRY_FQDN="registry.${DOMAIN}"
 QUARANTINE_PROJECT="quarantine"
 TRUSTED_PROJECT="trusted"
-COSIGN_KEY_NAME="cosign-registry-promote"
 
 VAULT_ADDRESS="$(resolve_host_ip vault)"
 VAULT_URL="https://${VAULT_ADDRESS}:8200"
@@ -78,40 +77,7 @@ DIGEST="$(incus exec "$REGISTRY_CONTAINER" -- curl -sk -u "${ROBOT_NAME}:${ROBOT
 [ -n "$DIGEST" ] || { echo "promote-image.sh: failed to resolve digest for ${TRUSTED_PROJECT}/${REPO}:${TAG}" >&2; exit 1; }
 TRUSTED_REF="${REGISTRY_FQDN}/${TRUSTED_PROJECT}/${REPO}@${DIGEST}"
 
-# Runs entirely inside the registry container: that's the one place with
-# cosign+syft installed and direct reachability to both Vault (mgmt's
-# 8200 rule allows every zone in) and Harbor (this container IS Harbor).
-# The sign AppRole's role_id/secret_id live in this container already
-# (provisioned by registry/10-install.sh), so the login happens here too
-# -- same "read files, log in, get a fresh token" pattern used by every
-# other AppRole consumer in this repo, just executed via incus exec
-# instead of directly on the host.
-log "signing ${TRUSTED_REF} with cosign (vault transit key: ${COSIGN_KEY_NAME})"
-incus exec "$REGISTRY_CONTAINER" -- env \
-    VAULT_ADDR="$VAULT_URL" \
-    ROBOT_NAME="$ROBOT_NAME" ROBOT_SECRET="$ROBOT_SECRET" \
-    REGISTRY_FQDN="$REGISTRY_FQDN" TRUSTED_REF="$TRUSTED_REF" \
-    COSIGN_KEY_NAME="$COSIGN_KEY_NAME" \
-    bash -c '
-        set -euo pipefail
-        ROLE_ID=$(cat /root/vault-cosign-sign-role-id)
-        SECRET_ID=$(cat /root/vault-cosign-sign-secret-id)
-        SIGN_TOKEN=$(curl -s -X POST "${VAULT_ADDR}/v1/auth/approle/login" \
-            -d "{\"role_id\":\"${ROLE_ID}\",\"secret_id\":\"${SECRET_ID}\"}" \
-            | grep -oP "\"client_token\":\"\K[^\"]*")
-        [ -n "$SIGN_TOKEN" ] || { echo "cosign sign: vault auth failed" >&2; exit 1; }
-        export VAULT_TOKEN="$SIGN_TOKEN"
-
-        echo "$ROBOT_SECRET" | cosign login "$REGISTRY_FQDN" -u "$ROBOT_NAME" --password-stdin
-
-        cosign sign --key "hashivault://${COSIGN_KEY_NAME}" --yes "$TRUSTED_REF"
-
-        echo "generating sbom with syft"
-        syft "registry:${TRUSTED_REF}" -o spdx-json > /tmp/sbom.spdx.json
-
-        cosign attest --predicate /tmp/sbom.spdx.json --type spdxjson --key "hashivault://${COSIGN_KEY_NAME}" --yes "$TRUSTED_REF"
-        rm -f /tmp/sbom.spdx.json
-    '
+./sign-and-attest-image.sh "$TRUSTED_REF"
 
 log "deleting ${QUARANTINE_PROJECT}/${REPO}:${TAG} (promoted copy now lives in ${TRUSTED_PROJECT} only)"
 incus exec "$REGISTRY_CONTAINER" -- curl -sk -f -u "${ROBOT_NAME}:${ROBOT_SECRET}" \

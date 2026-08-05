@@ -1624,14 +1624,36 @@ signing key" section)**:
   `install_cosign_syft()`) — same discipline as Harbor's own
   `HARBOR_SHA256`, not a curl-to-bash installer.
 
-**What happens at promotion time (`promote-image.sh`)**: after the
-existing Harbor artifact-copy (quarantine -> trusted, unchanged), it
-resolves the digest now sitting in `trusted`, then — entirely inside the
-`registry` container — logs into Vault with the sign AppRole, `cosign
-sign`s that exact digest, generates an SPDX SBOM with `syft`, and
-`cosign attest`s it to the same digest. Only a PROMOTE outcome ever gets
-signed; a REJECT never produces a signature, matching the existing
-reject-image.sh behavior (delete from quarantine, nothing more).
+**What happens at promotion time (`promote-image.sh` ->
+`sign-and-attest-image.sh`)**: after the existing Harbor artifact-copy
+(quarantine -> trusted, unchanged), `promote-image.sh` resolves the
+digest now sitting in `trusted` and calls `sign-and-attest-image.sh
+<trusted-ref>@<digest>` — a standalone script (the sign/attest logic
+used to live inline in `promote-image.sh`; pulled out so
+`backfill-signatures.sh`, below, can reuse the exact same logic instead
+of maintaining a second copy). Entirely inside the `registry` container,
+it logs into Vault with the sign AppRole, `cosign sign`s the digest,
+generates an SPDX-JSON SBOM with `syft`, and `cosign attest`s it to the
+same digest. Only a PROMOTE outcome ever gets signed; a REJECT never
+produces a signature, matching the existing reject-image.sh behavior
+(delete from quarantine, nothing more).
+
+**Backfilling already-approved images that predate this system
+(`backfill-signatures.sh`, wired into `registry/10-install.sh`)**: the
+signing system didn't exist when vault, Authentik's 3 images, and
+DefectDojo's 4 sidecars were originally promoted — those artifacts sat
+in `trusted` with no signature at all, which would fail `export-trusted-
+image.sh`'s verification forever with no way to fix it short of a full
+destroy+recreate. `backfill-signatures.sh` lists every artifact
+currently in `trusted` (Harbor's `with_accessory=true` API), skips
+anything that already has a cosign accessory attached, and calls
+`sign-and-attest-image.sh` for anything that doesn't. Idempotent by
+design — confirmed live re-running it twice in a row: first run signed
+all 7 outstanding images (vault was already signed from an earlier live
+test), second run reported all 8 "already signed, skipping", 0 newly
+signed. Wired into `registry/10-install.sh` right after the cosign/syft
+install step so this self-heals on every future deploy automatically —
+not something that has to be remembered and run by hand again.
 
 **What verifies it before anything loads the image (`export-trusted-
 image.sh`, and `registry/10-install.sh`'s own Harbor repoint)**: both now

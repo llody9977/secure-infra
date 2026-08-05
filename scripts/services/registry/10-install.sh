@@ -647,6 +647,18 @@ provision_cosign_approle_creds registry-cosign-verify /root/vault-cosign-verify-
 log "ensuring cosign + syft are installed in '$REGISTRY_CONTAINER'"
 install_cosign_syft "$REGISTRY_CONTAINER"
 
+# Self-healing, not a one-off: anything already sitting in `trusted` that
+# predates this signing system (e.g. vault, promoted long before the
+# Transit key/AppRoles above existed) would otherwise fail cosign
+# verification forever, with no script anywhere that could fix it short
+# of a full destroy+recreate. Running this on every deploy means it does
+# too -- idempotent (skips anything already signed), so this only ever
+# signs what's actually missing a signature. Not fatal: matches every
+# other vendor-image step's "one item's failure shouldn't abort the
+# whole install" reasoning.
+log "backfilling cosign signatures for anything already in trusted that predates this system"
+./backfill-signatures.sh || log "some of trusted's images couldn't be signed (see above) -- not fatal, they'll just keep failing cosign verification until this is re-run successfully"
+
 log "ensuring quarantine's scan-completed webhook targets n8n"
 incus exec "$REGISTRY_CONTAINER" -- bash -c "
     set -e
