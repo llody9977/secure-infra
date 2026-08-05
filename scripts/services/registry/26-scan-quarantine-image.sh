@@ -7,14 +7,24 @@
 # next; this script only scans and enriches, it makes no promote/reject
 # decision itself.
 #
-# Runs `trivy image` from *inside* the registry container, not the host:
-# cicd-trusted's ACL only allows the ingress zone in on 443 (nothing else
-# has a standing exception into that zone), so every Harbor API/registry
-# operation this repo performs runs via `incus exec` (Incus's own control
-# channel, not subject to network ACLs at all) — matching how
-# registry/10-install.sh already manages Harbor's projects/robots. No local
-# Docker daemon is needed either: `trivy image` can scan any OCI registry
-# reference directly given credentials.
+# Triggers Harbor's OWN native scan (its bundled Trivy adapter) via the
+# Harbor API rather than running a separate `trivy image` CLI call --
+# means Harbor's UI shows accurate "Scanned"/vulnerability-count status
+# for images this pipeline actually processed (previously always showed
+# "Not Scanned", since our own external trivy run never touched Harbor's
+# own scan state at all), and there is only ever one real scan per image,
+# not two independent ones. Harbor's own report comes back in its own
+# normalized JSON schema (id/package/version/severity/...), not raw Trivy
+# format, so it's translated into Trivy's own report shape below before
+# handing it to DefectDojo -- this keeps every downstream step (DefectDojo
+# import, EPSS/KEV enrichment, 30-evaluate-promotion.py) completely
+# unchanged; only where the report comes from is different.
+#
+# Runs via `incus exec` inside the registry container throughout, not
+# from the host: cicd-trusted's ACL only allows the ingress zone in on
+# 443 (nothing else has a standing exception into that zone), so every
+# Harbor API operation this repo performs runs this way — matching how
+# registry/10-install.sh already manages Harbor's projects/robots.
 set -euo pipefail
 exec </dev/null
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -50,25 +60,90 @@ if [ -z "$DD_TOKEN" ]; then
     exit 1
 fi
 
-log "scanning ${QUARANTINE_PROJECT}/${REPO}:${TAG} with trivy image"
+log "triggering harbor's own native scan on ${QUARANTINE_PROJECT}/${REPO}:${TAG}"
+incus exec "$REGISTRY_CONTAINER" -- curl -sk -f -u "admin:${HARBOR_ADMIN_PASSWORD}" \
+    -X POST "https://${REGISTRY_FQDN}/api/v2.0/projects/${QUARANTINE_PROJECT}/repositories/${REPO}/artifacts/${TAG}/scan" \
+    -H 'Content-Type: application/json' -d '{}'
+
+log "waiting for harbor's scan to complete"
+SCAN_STATUS=""
+for _ in $(seq 1 60); do
+    SCAN_STATUS="$(incus exec "$REGISTRY_CONTAINER" -- curl -sk -u "admin:${HARBOR_ADMIN_PASSWORD}" \
+        "https://${REGISTRY_FQDN}/api/v2.0/projects/${QUARANTINE_PROJECT}/repositories/${REPO}/artifacts/${TAG}?with_scan_overview=true" \
+        | python3 -c '
+import json,sys
+try:
+    d = json.load(sys.stdin)
+    overview = d.get("scan_overview") or {}
+    status = ""
+    for v in overview.values():
+        status = v.get("scan_status", "")
+        break
+    print(status)
+except Exception:
+    print("")
+' 2>/dev/null || true)"
+    [ "$SCAN_STATUS" = "Success" ] && break
+    if [ "$SCAN_STATUS" = "Error" ]; then
+        echo "harbor's own scan errored for ${REPO}:${TAG}" >&2
+        exit 1
+    fi
+    sleep 5
+done
+if [ "$SCAN_STATUS" != "Success" ]; then
+    echo "harbor's scan did not complete in time for ${REPO}:${TAG} (last status: '${SCAN_STATUS}')" >&2
+    exit 1
+fi
+
+log "fetching harbor's scan report and translating it into trivy-compatible json for defectdojo"
 REPORT_NAME="trivy-quarantine-$(echo "${REPO}-${TAG}" | tr -c 'a-zA-Z0-9_.-' '_').json"
 REPORT_IN_CONTAINER="/tmp/${REPORT_NAME}"
-# --image-src remote, not trivy's own default priority order (docker,
-# containerd, podman, remote): this script's whole design point is
-# scanning Harbor's own registry copy by reference, not whatever might
-# happen to already be cached in the registry container's local docker
-# daemon under a matching name. Confirmed live: a stale local docker tag
-# left over from an earlier debugging attempt (registry.home.arap/
-# quarantine/defectdojo-postgres:18.4-alpine, tagged via plain docker
-# pull/tag before this repo switched to skopeo for vendor-image imports)
-# silently shadowed the real, correctly-pushed Harbor image — trivy's
-# "docker" backend matched it first and fed trivy a broken local
-# representation, throwing an utterly misleading "not found in tar"
-# error that looked like image corruption but had nothing to do with
-# Harbor's actual (perfectly valid) copy at all.
-incus exec "$REGISTRY_CONTAINER" -- env TRIVY_USERNAME=admin TRIVY_PASSWORD="$HARBOR_ADMIN_PASSWORD" \
-    trivy image --insecure --image-src remote --format json --output "$REPORT_IN_CONTAINER" --quiet \
-    "${REGISTRY_FQDN}/${QUARANTINE_PROJECT}/${REPO}:${TAG}"
+ARTIFACT_REF="${REGISTRY_FQDN}/${QUARANTINE_PROJECT}/${REPO}:${TAG}"
+incus exec "$REGISTRY_CONTAINER" -- env \
+    HARBOR_ADMIN_PASSWORD="$HARBOR_ADMIN_PASSWORD" REGISTRY_FQDN="$REGISTRY_FQDN" \
+    QUARANTINE_PROJECT="$QUARANTINE_PROJECT" REPO="$REPO" TAG="$TAG" \
+    ARTIFACT_REF="$ARTIFACT_REF" REPORT_IN_CONTAINER="$REPORT_IN_CONTAINER" \
+    bash -c '
+        set -euo pipefail
+        curl -sk -f -u "admin:${HARBOR_ADMIN_PASSWORD}" \
+            -H "Accept: application/json" \
+            "https://${REGISTRY_FQDN}/api/v2.0/projects/${QUARANTINE_PROJECT}/repositories/${REPO}/artifacts/${TAG}/additions/vulnerabilities" \
+            -o /tmp/harbor-report-raw.json
+        python3 -c "
+import json, os
+d = json.load(open(\"/tmp/harbor-report-raw.json\"))
+key = next(iter(d))
+report = d[key]
+vulns = report.get(\"vulnerabilities\") or []
+trivy_vulns = []
+for v in vulns:
+    entry = {
+        \"VulnerabilityID\": v.get(\"id\", \"\"),
+        \"PkgName\": v.get(\"package\", \"\"),
+        \"InstalledVersion\": v.get(\"version\", \"\"),
+        \"FixedVersion\": v.get(\"fix_version\", \"\"),
+        \"Severity\": (v.get(\"severity\") or \"UNKNOWN\").upper(),
+        \"Description\": v.get(\"description\", \"\"),
+        \"References\": v.get(\"links\") or [],
+        \"CweIDs\": v.get(\"cwe_ids\") or [],
+    }
+    vendor_cvss = (v.get(\"vendor_attributes\") or {}).get(\"CVSS\")
+    if vendor_cvss:
+        entry[\"CVSS\"] = vendor_cvss
+    trivy_vulns.append(entry)
+trivy_report = {
+    \"SchemaVersion\": 2,
+    \"ArtifactName\": os.environ[\"ARTIFACT_REF\"],
+    \"Results\": [{
+        \"Target\": os.environ[\"REPO\"] + \":\" + os.environ[\"TAG\"],
+        \"Class\": \"os-pkgs\",
+        \"Vulnerabilities\": trivy_vulns,
+    }],
+}
+json.dump(trivy_report, open(os.environ[\"REPORT_IN_CONTAINER\"], \"w\"))
+"
+        rm -f /tmp/harbor-report-raw.json
+    '
 
 REPORT_LOCAL="$(mktemp --suffix=.json)"
 incus file pull "${REGISTRY_CONTAINER}${REPORT_IN_CONTAINER}" "$REPORT_LOCAL"

@@ -1371,16 +1371,47 @@ automatically, same built-in Trivy adapter used everywhere else) fires to
 n8n, which then walks four stages via its SSH dispatcher (see "Note on
 n8n" above):
 
-1. **`26-scan-quarantine-image.sh <repo:tag>`** — runs `trivy image`
-   against the Harbor reference directly (no local Docker daemon needed —
-   Trivy can scan any OCI registry reference given credentials), imports
-   into DefectDojo as its own product, then enriches it with the exact
-   same EPSS/KEV/ransomware pipeline (`enrich_findings.py`, unmodified)
-   used for every other scan in this repo. Criticality comes from the new
-   `config/app_criticality.env` (mirrors `ASSET_METADATA`'s format:
-   `app-name:criticality:internet_facing`) — an app not listed there
-   defaults to `medium:false` with a logged warning, so a missing entry is
-   visible rather than silently mis-trusted.
+1. **`26-scan-quarantine-image.sh <repo:tag>`** — triggers Harbor's own
+   native scan (its bundled Trivy adapter) via the Harbor API, polls for
+   completion, then fetches Harbor's own vulnerability report and
+   translates it into Trivy's own report shape before handing it to
+   DefectDojo. This replaced an earlier version that ran a separate
+   `trivy image` CLI call directly against the Harbor reference — that
+   worked, but meant Harbor's own UI always showed "Not Scanned" for
+   every image this pipeline ever processed, since the external scan
+   never touched Harbor's own scan state at all, and there were
+   effectively two independent scans of the same image (Harbor's
+   auto-scan-on-push, and this pipeline's own separate one) rather than
+   one. Using Harbor's own scan API means there is only ever one real
+   scan, and Harbor's UI now accurately reflects it. Harbor's own report
+   comes back in its own normalized schema (`id`/`package`/`version`/
+   `severity`/...), confirmed live against a real scan with actual
+   findings — translated field-for-field into Trivy's
+   `VulnerabilityID`/`PkgName`/`InstalledVersion`/`FixedVersion`/
+   `Severity`/`Description`/`References`/`CweIDs`/`CVSS` shape (the CVSS
+   sub-structure is identical in both, no translation needed there) so
+   every downstream step — DefectDojo's own Trivy importer, the EPSS/KEV
+   enrichment (`enrich_findings.py`, unmodified), and
+   `30-evaluate-promotion.py`'s decision logic — needed zero changes.
+   Verified end-to-end against a real test image (alpine:3.20, promoted
+   through the whole flow then cleaned up): 2720 real findings imported,
+   2511 EPSS-matched, evaluation correctly returned `PROMOTE`. Criticality
+   still comes from `config/app_criticality.env` (mirrors
+   `ASSET_METADATA`'s format: `app-name:criticality:internet_facing`) — an
+   app not listed there defaults to `medium:false` with a logged warning,
+   so a missing entry is visible rather than silently mis-trusted.
+
+   A real, separate bug fixed alongside this: `registry/10-install.sh`'s
+   `create_or_reuse_robot()` helper used to skip re-creating a robot
+   entirely whenever its secret already existed in Vault — meaning a
+   robot's *permissions* changing in this file (nothing needed changing
+   for this specific swap, since `26-scan-quarantine-image.sh` already
+   authenticates as Harbor's admin account directly, but the gap was
+   real and would have silently swallowed any future permission change)
+   would never actually apply to an already-provisioned robot on a
+   normal re-run. Now compares the robot's live Harbor-side permissions
+   (canonicalized, order-independent) against what's requested, and only
+   skips when they genuinely match.
 
 2. **`30-evaluate-promotion.py`** (via its `.sh` wrapper) — decides
    promote or reject. **Fully deterministic, no AI review, no gray zone,

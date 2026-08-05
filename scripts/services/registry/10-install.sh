@@ -330,14 +330,54 @@ create_or_reuse_robot() {
     local robot_name="$1" permissions_json="$2"
     local vault_kv_path="secret/data/registry/robot-${robot_name}"
 
+    # A secret already sitting in Vault used to be the ONLY thing this
+    # checked -- confirmed a real gap fixing this for push-quarantine's
+    # scan permission: a robot's DESIRED permissions changing (e.g. a new
+    # action added here) silently never took effect on a re-run, since
+    # this returned before ever comparing against what Harbor actually
+    # granted. Canonicalized (sorted, order-independent) comparison
+    # against the robot's live permissions from Harbor's own API, not
+    # just "does a secret exist" -- only skips the delete+recreate when
+    # they genuinely match.
+    local existing_permissions_canon
+    existing_permissions_canon="$(incus exec "$REGISTRY_CONTAINER" -- bash -c "
+        PW='${HARBOR_ADMIN_PASSWORD}'
+        curl -sk -u \"admin:\$PW\" \"https://${REGISTRY_FQDN}/api/v2.0/robots\" \
+            | python3 -c 'import json,sys
+robots = json.load(sys.stdin)
+name = \"${robot_name}\"
+perms = None
+for r in robots:
+    short = r[\"name\"].split(\"+\")[-1].removeprefix(\"robot\$\")
+    if short == name:
+        perms = r.get(\"permissions\") or []
+        break
+if perms is None:
+    print(\"\")
+else:
+    canon = sorted(
+        (p[\"kind\"], p[\"namespace\"], tuple(sorted((a[\"resource\"], a[\"action\"]) for a in p[\"access\"])))
+        for p in perms
+    )
+    print(json.dumps(canon))'
+    ")"
+    local desired_permissions_canon
+    desired_permissions_canon="$(echo "$permissions_json" | python3 -c 'import json,sys
+d = json.load(sys.stdin)
+canon = sorted(
+    (p["kind"], p["namespace"], tuple(sorted((a["resource"], a["action"]) for a in p["access"])))
+    for p in d["permissions"]
+)
+print(json.dumps(canon))')"
+
     local http_code
     http_code="$(curl -s -o /dev/null -w '%{http_code}' "${VAULT_URL}/v1/${vault_kv_path}" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}")"
-    if [ "$http_code" = "200" ]; then
-        log "robot '$robot_name' secret already in vault, skipping"
+    if [ "$http_code" = "200" ] && [ "$existing_permissions_canon" = "$desired_permissions_canon" ]; then
+        log "robot '$robot_name' secret already in vault and permissions unchanged, skipping"
         return
     fi
 
-    log "creating harbor robot '$robot_name'"
+    log "creating/updating harbor robot '$robot_name'"
     incus exec "$REGISTRY_CONTAINER" -- bash -c "
         set -e
         PW='${HARBOR_ADMIN_PASSWORD}'
