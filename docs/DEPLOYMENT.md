@@ -1735,6 +1735,63 @@ one image's failure as fatal to the batch (see the note above). Fixed
 alongside the digest pinning, since resolving this entry's digest is
 what surfaced the pull failure in the first place.
 
+## Note on Harbor's own UI status badges (Vulnerabilities/SBOM/Signed) vs this repo's real security signal
+
+Prompted directly by the user noticing an approved image in Harbor's own
+UI showing "Not Scanned", "No SBOM", and a red X under "Signed" all at
+once, and asking why. Three separate, distinct findings:
+
+- **"Not Scanned" for already-vetted images**: the same bootstrap-order
+  gap pattern seen elsewhere in this repo -- everything promoted before
+  `26-scan-quarantine-image.sh` started routing scans through Harbor's
+  own API (see the note above) was correctly scanned and evaluated at
+  the time via the old direct-`trivy`-CLI path, but that never touched
+  Harbor's own scan state at all. `trigger-harbor-scan.sh` was extracted
+  out of `26-scan-quarantine-image.sh` (same reasoning as
+  `sign-and-attest-image.sh`'s own extraction -- reusable instead of
+  duplicated) and a new `backfill-scans.sh` lists every artifact
+  currently in `trusted`, skips anything already `scan_status=Success`,
+  and triggers Harbor's native scan for anything that isn't. Wired into
+  `registry/10-install.sh` right after the signature backfill, so this
+  self-heals on every future deploy too. Verified live: all 5
+  previously-unscanned trusted images (vault, authentik-postgres,
+  defectdojo-django, defectdojo-nginx, defectdojo-postgres) now show
+  real vulnerability counts in Harbor's UI; a second run confirmed
+  idempotency (0 scanned, 8 already scanned).
+
+- **"No SBOM" — a real upstream manifest-format limitation, not a bug
+  here.** Harbor's own native SBOM generation (`POST .../scan` with
+  `scan_type: sbom`) errors outright for every image in this stack:
+  `"addition SBOM isn't supported for IMAGE(manifest version 2)"`.
+  Confirmed live: every promoted artifact's `manifest_media_type` is
+  `application/vnd.docker.distribution.manifest.v2+json` (Docker
+  Schema2, since that's what Docker Hub/GHCR still serve for
+  compatibility) — Harbor's native SBOM feature only supports OCI
+  manifests. Converting to OCI at import time is possible (skopeo can
+  do it) but is a real, separate change with its own blast radius, not
+  attempted here since this repo already has a working SBOM via `syft` +
+  `cosign attest` (see the cryptographic-attestation note above) —
+  Harbor's own SBOM tab staying empty is a cosmetic gap only, tracked as
+  a follow-up, not a security gap.
+
+- **"Signed" showing a red X despite a real cosign signature being
+  present — permanent, and not fixable via configuration.** Confirmed by
+  checking both the `trusted` project's own metadata and every system-
+  wide configuration key for anything related to "trust", "notation",
+  "cosign", or "sign" — none exist in this Harbor version at all. This
+  UI element is a vestige of Harbor's legacy Notary-based Docker Content
+  Trust integration (long superseded industry-wide by cosign/Notation,
+  and never wired up in this repo, since cosign is the actively
+  maintained, correct choice) — there is no setting anywhere that makes
+  Harbor recognize an OCI-referrer-based cosign signature as "Signed".
+  The actual proof still exists and is independently verifiable: expand
+  an artifact's row in Harbor's UI (or query
+  `?with_accessory=true` via the API) to see the real signature +
+  attestation accessories directly — this is what every consumer in this
+  repo (`export-trusted-image.sh`, Harbor's own repoint) actually
+  verifies before ever loading an image, regardless of what this one
+  cosmetic badge shows.
+
 ## Note on a silent Harbor TLS cert bug (found during Authentik/OIDC work)
 
 Harbor's externally-served TLS certificate had been self-signed the

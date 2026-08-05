@@ -699,6 +699,17 @@ install_cosign_syft "$REGISTRY_CONTAINER"
 log "backfilling cosign signatures for anything already in trusted that predates this system"
 ./backfill-signatures.sh || log "some of trusted's images couldn't be signed (see above) -- not fatal, they'll just keep failing cosign verification until this is re-run successfully"
 
+# Same reasoning as the signature backfill above, for a different gap:
+# anything promoted before 26-scan-quarantine-image.sh started routing
+# scans through Harbor's own API (rather than a separate trivy CLI call)
+# was correctly scanned and evaluated at the time, but Harbor's own scan
+# state was never touched, so Harbor's UI still shows "Not Scanned" for
+# it. Purely a UI-accuracy backfill -- doesn't touch DefectDojo or
+# re-run promotion evaluation, since these artifacts already cleared
+# that gate once.
+log "backfilling harbor-native scans for anything already in trusted that predates this system"
+./backfill-scans.sh || log "some of trusted's images couldn't be scanned (see above) -- not fatal, harbor's UI will just keep showing 'Not Scanned' for them until this is re-run successfully"
+
 log "ensuring quarantine's scan-completed webhook targets n8n"
 incus exec "$REGISTRY_CONTAINER" -- bash -c "
     set -e

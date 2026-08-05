@@ -60,40 +60,7 @@ if [ -z "$DD_TOKEN" ]; then
     exit 1
 fi
 
-log "triggering harbor's own native scan on ${QUARANTINE_PROJECT}/${REPO}:${TAG}"
-incus exec "$REGISTRY_CONTAINER" -- curl -sk -f -u "admin:${HARBOR_ADMIN_PASSWORD}" \
-    -X POST "https://${REGISTRY_FQDN}/api/v2.0/projects/${QUARANTINE_PROJECT}/repositories/${REPO}/artifacts/${TAG}/scan" \
-    -H 'Content-Type: application/json' -d '{}'
-
-log "waiting for harbor's scan to complete"
-SCAN_STATUS=""
-for _ in $(seq 1 60); do
-    SCAN_STATUS="$(incus exec "$REGISTRY_CONTAINER" -- curl -sk -u "admin:${HARBOR_ADMIN_PASSWORD}" \
-        "https://${REGISTRY_FQDN}/api/v2.0/projects/${QUARANTINE_PROJECT}/repositories/${REPO}/artifacts/${TAG}?with_scan_overview=true" \
-        | python3 -c '
-import json,sys
-try:
-    d = json.load(sys.stdin)
-    overview = d.get("scan_overview") or {}
-    status = ""
-    for v in overview.values():
-        status = v.get("scan_status", "")
-        break
-    print(status)
-except Exception:
-    print("")
-' 2>/dev/null || true)"
-    [ "$SCAN_STATUS" = "Success" ] && break
-    if [ "$SCAN_STATUS" = "Error" ]; then
-        echo "harbor's own scan errored for ${REPO}:${TAG}" >&2
-        exit 1
-    fi
-    sleep 5
-done
-if [ "$SCAN_STATUS" != "Success" ]; then
-    echo "harbor's scan did not complete in time for ${REPO}:${TAG} (last status: '${SCAN_STATUS}')" >&2
-    exit 1
-fi
+./trigger-harbor-scan.sh "$QUARANTINE_PROJECT" "$REPO" "$TAG"
 
 log "fetching harbor's scan report and translating it into trivy-compatible json for defectdojo"
 REPORT_NAME="trivy-quarantine-$(echo "${REPO}-${TAG}" | tr -c 'a-zA-Z0-9_.-' '_').json"
