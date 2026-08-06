@@ -36,7 +36,7 @@ jobs:
       packages: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install trivy, skopeo, cosign, syft
         run: .github/scripts/install-tools.sh
@@ -153,7 +153,7 @@ jobs:
 
       - name: Upload trivy reports (audit trail regardless of decision)
         if: steps.check.outputs.need_build == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: trivy-reports-defectdojo
           path: |
@@ -207,9 +207,9 @@ jobs:
     continue-on-error: true
     runs-on: [self-hosted, cicd-trusted]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: trivy-reports-defectdojo
           path: trivy-reports

@@ -74,7 +74,7 @@ jobs:
       decision: ${{ steps.finalize.outputs.decision }}
       digest: ${{ steps.finalize.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install trivy, skopeo, cosign, syft
         run: .github/scripts/install-tools.sh
@@ -98,7 +98,7 @@ jobs:
 
       - name: Download shared EPSS/KEV data
         if: steps.check.outputs.state == 'not_published'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ inputs.epss-kev-artifact }}
 
@@ -122,7 +122,7 @@ jobs:
       - name: Upload trivy report (audit trail regardless of decision)
         if: steps.check.outputs.state == 'not_published'
         run: echo "${{ inputs.image-name }}" > trivy-report.image-name.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: steps.check.outputs.state == 'not_published'
         with:
           # image-name/tag can each contain dashes, so the artifact name

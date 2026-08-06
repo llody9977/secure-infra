@@ -37,6 +37,13 @@ if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; t
     exit 0
 fi
 
+VULN_TABLE_FILE="$(mktemp)"
+if [ -f "$TRIVY_REPORT" ]; then
+    python3 "$(dirname "${BASH_SOURCE[0]}")/format-vuln-table.py" "$TRIVY_REPORT" > "$VULN_TABLE_FILE"
+else
+    echo "_No trivy report available._" > "$VULN_TABLE_FILE"
+fi
+
 NOTES_FILE="$(mktemp)"
 cat > "$NOTES_FILE" <<NOTES
 ## ${IMAGE_NAME} ${TAG} -- Promoted
@@ -44,6 +51,8 @@ cat > "$NOTES_FILE" <<NOTES
 Scanned with Trivy, evaluated against this repo's KEV/EPSS/ransomware
 policy (see \`scripts/services/registry/30-evaluate-promotion.py\`),
 keylessly signed via Sigstore, and SBOM-attested.
+
+$(cat "$VULN_TABLE_FILE")
 
 ### Pull (digest-pinned)
 \`\`\`
@@ -78,5 +87,5 @@ gh release create "$RELEASE_TAG" \
     --notes-file "$NOTES_FILE" \
     "${ASSETS[@]}"
 
-rm -f "$NOTES_FILE"
+rm -f "$NOTES_FILE" "$VULN_TABLE_FILE"
 echo "created release ${RELEASE_TAG}"
