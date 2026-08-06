@@ -32,7 +32,7 @@ jobs:
   build-scan-sign-publish:
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       packages: write
       id-token: write
     steps:
@@ -128,12 +128,22 @@ jobs:
             DIGEST="$(skopeo inspect --format '{{.Digest}}' --creds "${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}" "docker://${GHCR_REF}")"
             echo "pushed ${GHCR_REF}@${DIGEST}"
 
-            .github/scripts/sign-and-attest-keyless.sh "ghcr.io/${{ github.repository }}/${IMAGE_NAME}@${DIGEST}"
+            # Distinct filename per image -- both share this same
+            # working directory within the loop, so a fixed
+            # "sbom.spdx.json" default would have the second image's
+            # SBOM silently overwrite the first's before either gets
+            # attached to its own release below.
+            SBOM_OUTPUT="sbom-${IMAGE_NAME}.spdx.json" .github/scripts/sign-and-attest-keyless.sh "ghcr.io/${{ github.repository }}/${IMAGE_NAME}@${DIGEST}"
 
             source config/cosign.env
             source scripts/services/lib.sh
             verify_keyless_signature "" "ghcr.io/${{ github.repository }}/${IMAGE_NAME}@${DIGEST}"
             echo "verified: ghcr.io/${{ github.repository }}/${IMAGE_NAME}@${DIGEST}"
+
+            .github/scripts/create-release.sh \
+              "$IMAGE_NAME" "$VERSION" \
+              "Built from source: \`https://github.com/DefectDojo/django-DefectDojo.git@${VERSION}\` (commit-verified, see scripts/services/defectdojo/10-install.sh)" \
+              "$DIGEST" "trivy-report-${IMAGE_NAME}.json" "sbom-${IMAGE_NAME}.spdx.json"
 
             PACKAGE_PATH="${REPO_NAME}%2F${IMAGE_NAME}"
             if ! gh api --method PATCH "/user/packages/container/${PACKAGE_PATH}/visibility" -f visibility=public; then

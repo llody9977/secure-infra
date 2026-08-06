@@ -49,7 +49,7 @@ jobs:
   scan-sign-publish:
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       packages: write
       id-token: write
     outputs:
@@ -142,6 +142,16 @@ jobs:
           GHCR_REF="ghcr.io/${{ github.repository }}/${{ inputs.image-name }}@${{ steps.publish.outputs.digest }}"
           verify_keyless_signature "" "$GHCR_REF"
           echo "verified: ${GHCR_REF}"
+
+      - name: Create GitHub Release (per-image evidence + decision record)
+        if: steps.evaluate.outputs.decision == 'PROMOTE'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          .github/scripts/create-release.sh \
+            "${{ inputs.image-name }}" "${{ inputs.tag }}" \
+            "Upstream: \`${{ inputs.upstream-ref }}\`" \
+            "${{ steps.publish.outputs.digest }}" trivy-report.json sbom.spdx.json
 
       - name: Set package visibility to public
         if: steps.evaluate.outputs.decision == 'PROMOTE'

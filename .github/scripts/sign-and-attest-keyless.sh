@@ -20,11 +20,14 @@ echo "signing ${IMAGE_REF} (keyless)"
 cosign sign "$IMAGE_REF"
 
 echo "generating sbom with syft"
-SBOM_FILE="$(mktemp --suffix=.spdx.json)"
+# Written to a fixed, predictable name in the caller's own cwd (not a
+# mktemp path that gets deleted) -- the calling workflow attaches this
+# same file as a GitHub Release asset afterward, so regenerating it a
+# second time just to have a copy on disk would be wasteful.
+SBOM_FILE="${SBOM_OUTPUT:-sbom.spdx.json}"
 syft "registry:${IMAGE_REF}" -o spdx-json > "$SBOM_FILE"
 
 echo "attesting sbom (keyless)"
 cosign attest --predicate "$SBOM_FILE" --type spdxjson "$IMAGE_REF"
-rm -f "$SBOM_FILE"
 
 echo "done. ${IMAGE_REF} is signed and SBOM-attested (keyless)."
