@@ -111,6 +111,7 @@ jobs:
 
             echo "=== ${IMAGE_NAME} ==="
             trivy image --format json --output "trivy-report-${IMAGE_NAME}.json" "$LOCAL_REF"
+            echo "${IMAGE_NAME} trivy-report-${IMAGE_NAME}.json" >> trivy-reports-manifest.txt
 
             DECISION="$(.github/scripts/evaluate-promote.sh \
               "$IMAGE_NAME" "trivy-report-${IMAGE_NAME}.json" \
@@ -139,3 +140,53 @@ jobs:
               echo "::warning::could not set ${IMAGE_NAME} package visibility to public via API -- set it manually under the package's own Settings"
             fi
           done
+
+      - name: Upload trivy reports (audit trail regardless of decision)
+        if: steps.check.outputs.need_build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-reports-defectdojo
+          path: |
+            trivy-report-*.json
+            trivy-reports-manifest.txt
+          retention-days: 30
+          if-no-files-found: ignore
+
+  record-to-defectdojo:
+    # Async, best-effort dashboard/history write -- same reasoning as
+    # vendor-images-ghcr.yml's own equivalent job: never gates
+    # promotion (already happened inline above) and must never fail
+    # this run just because DefectDojo is unreachable.
+    needs: build-scan-sign-publish
+    if: always()
+    continue-on-error: true
+    runs-on: [self-hosted, cicd-trusted]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: trivy-reports-defectdojo
+          path: trivy-reports
+        continue-on-error: true
+
+      - name: Fetch EPSS + KEV data
+        run: |
+          set -euo pipefail
+          curl -sL --max-time 60 https://epss.cyentia.com/epss_scores-current.csv.gz -o epss_scores-current.csv.gz
+          curl -s --max-time 60 https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json -o known_exploited_vulnerabilities.json
+
+      - name: Post each report to DefectDojo (best-effort, never blocks)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          if [ ! -f trivy-reports/trivy-reports-manifest.txt ]; then
+            echo "nothing was built this run, nothing to record"
+            exit 0
+          fi
+          while read -r image_name report_file; do
+            [ -n "$image_name" ] || continue
+            .github/scripts/record-to-defectdojo.sh "$image_name" "trivy-reports/${report_file}" \
+              epss_scores-current.csv.gz known_exploited_vulnerabilities.json \
+              || echo "::warning::failed to record ${image_name} in DefectDojo (non-blocking)"
+          done < trivy-reports/trivy-reports-manifest.txt

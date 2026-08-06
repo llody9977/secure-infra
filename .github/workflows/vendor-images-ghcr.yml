@@ -67,3 +67,43 @@ jobs:
       tag: ${{ matrix.tag }}
       epss-kev-artifact: epss-kev-data-${{ github.run_id }}
     secrets: inherit
+
+  record-to-defectdojo:
+    # Async, best-effort dashboard/history write -- never gates
+    # promotion (that already happened, inline, inside each matrix leg
+    # above) and must never fail this run just because DefectDojo is
+    # unreachable. Needs the self-hosted runner specifically: only it
+    # sits in a zone that can reach DefectDojo's mgmt-zone address, and
+    # it authenticates via its own Vault AppRole (runner-defectdojo-
+    # admin-read), never by reading anything off the NUC's disk
+    # directly -- see .github/scripts/record-to-defectdojo.sh's own
+    # header comment.
+    needs: publish
+    if: always()
+    continue-on-error: true
+    runs-on: [self-hosted, cicd-trusted]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: trivy-report-*
+          path: trivy-reports
+        continue-on-error: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: epss-kev-data-${{ github.run_id }}
+        continue-on-error: true
+
+      - name: Post each report to DefectDojo (best-effort, never blocks)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          for dir in trivy-reports/*/; do
+            [ -f "${dir}trivy-report.image-name.txt" ] || continue
+            image_name="$(cat "${dir}trivy-report.image-name.txt")"
+            .github/scripts/record-to-defectdojo.sh "$image_name" "${dir}trivy-report.json" \
+              epss_scores-current.csv.gz known_exploited_vulnerabilities.json \
+              || echo "::warning::failed to record ${image_name} in DefectDojo (non-blocking)"
+          done
