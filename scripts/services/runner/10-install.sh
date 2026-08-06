@@ -113,9 +113,22 @@ REGISTRY_POLICY_JSON="$(python3 -c 'import json; print(json.dumps({"policy": "pa
 curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/runner-registry-push-quarantine-read" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "$REGISTRY_POLICY_JSON" >/dev/null
 
+# Third, separate policy so the async, best-effort "post scan results to
+# DefectDojo" GHCR-pipeline step (.github/scripts/record-to-defectdojo.sh,
+# run as an ordinary job step on this runner, not through
+# runner-dispatch.sh's SSH boundary -- it never needs root/incus access,
+# only DefectDojo's own HTTPS API, reachable directly since this runner
+# already sits in a zone the mgmt-acl rule already admits) can get a
+# fresh DefectDojo API token without ever touching
+# /root/defectdojo-admin-password on the NUC itself.
+DEFECTDOJO_ADMIN_KV_PATH="secret/data/defectdojo/admin-creds"
+DEFECTDOJO_POLICY_JSON="$(python3 -c 'import json; print(json.dumps({"policy": "path \"'"$DEFECTDOJO_ADMIN_KV_PATH"'\" {\n  capabilities = [\"read\"]\n}"}))')"
+curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/runner-defectdojo-admin-read" \
+    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "$DEFECTDOJO_POLICY_JSON" >/dev/null
+
 curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/runner" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
-    -d '{"token_policies": "runner-github-app-key-read,runner-registry-push-quarantine-read", "token_no_default_policy": true, "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
+    -d '{"token_policies": "runner-github-app-key-read,runner-registry-push-quarantine-read,runner-defectdojo-admin-read", "token_no_default_policy": true, "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
     >/dev/null
 
 ROLE_ID="$(curl -sk "${VAULT_URL}/v1/auth/approle/role/runner/role-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \

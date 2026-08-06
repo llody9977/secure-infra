@@ -83,10 +83,19 @@ jobs:
 
       - name: Upload trivy report (audit trail regardless of decision)
         if: always()
-        uses: actions/upload-artifact@v4
+        run: echo "${{ inputs.image-name }}" > trivy-report.image-name.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
+          # image-name/tag can each contain dashes, so the artifact name
+          # alone isn't safely parseable back into its parts downstream
+          # (record-to-defectdojo's job needs image-name specifically) --
+          # a sidecar file inside the artifact carries it unambiguously
+          # instead of relying on string-splitting the artifact name.
           name: trivy-report-${{ inputs.image-name }}-${{ inputs.tag }}
-          path: trivy-report.json
+          path: |
+            trivy-report.json
+            trivy-report.image-name.txt
           retention-days: 30
 
       - name: Check tag immutability
