@@ -298,10 +298,22 @@ else
             verify_keyless_signature "$DEFECTDOJO_CONTAINER" "ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/${image_name}@${DD_GHCR_DIGESTS[$image_name]}"
         done
 
+        # Matches on the bare image name with a wildcard prefix (any
+        # registry/path currently in front of it), not the exact literal
+        # upstream string -- confirmed live this container's compose
+        # file was already through one Harbor repoint before this script
+        # ever ran (registry.home.arap/trusted/...), so a pattern
+        # searching for the ORIGINAL pre-any-repoint upstream string
+        # (as vault's and idp's own equivalent code once assumed too)
+        # silently matches nothing and no-ops -- sed doesn't error on a
+        # non-matching pattern, so this produced no error, just an
+        # ineffective repoint. Restricting to lines containing "image:"
+        # so this can't accidentally match the bare name anywhere else
+        # in the file.
         log "repointing defectdojo's compose file to reference GHCR"
         incus exec "$DEFECTDOJO_CONTAINER" -- sed -i \
-            -e "s|image: \"defectdojo/defectdojo-django:\${DJANGO_VERSION:-latest}\"|image: \"ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/defectdojo-django:\${DJANGO_VERSION:-latest}\"|" \
-            -e "s|image: \"defectdojo/defectdojo-nginx:\${NGINX_VERSION:-latest}\"|image: \"ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/defectdojo-nginx:\${NGINX_VERSION:-latest}\"|" \
+            -e "/image:/ s|[a-zA-Z0-9._/-]*defectdojo-django:|ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/defectdojo-django:|" \
+            -e "/image:/ s|[a-zA-Z0-9._/-]*defectdojo-nginx:|ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/defectdojo-nginx:|" \
             /opt/defectdojo/docker-compose.yml
 
         for entry in $VENDOR_IMAGES; do
@@ -312,7 +324,7 @@ else
             upstream_ref="${rest#*:}"
             tag="${upstream_ref##*:}"
             incus exec "$DEFECTDOJO_CONTAINER" -- sed -i \
-                "s|image: ${upstream_ref}\(@sha256:[a-f0-9]*\)\?|image: ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/${image_name}:${tag}|" \
+                "/image:/ s|[a-zA-Z0-9._/-]*${image_name}:[a-zA-Z0-9._-]*|ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/${image_name}:${tag}|" \
                 /opt/defectdojo/docker-compose.yml
         done
 
