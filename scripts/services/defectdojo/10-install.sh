@@ -21,6 +21,8 @@ source ../../../config/dns/hosts.env
 source ../../../config/defectdojo.env
 source ../../../config/vault.env
 source ../../../config/vendor_images.env
+source ../../../config/runner.env
+source ../../../config/cosign.env
 
 DEFECTDOJO_CONTAINER="defectdojo"
 DEFECTDOJO_ZONE="$(host_entry_for "$DEFECTDOJO_CONTAINER" | cut -d: -f1)"
@@ -34,7 +36,6 @@ DEFECTDOJO_FQDN="defectdojo.${DOMAIN}"
 # self-checks, since renaming the container itself would be a much
 # bigger, riskier change than what was actually being asked for.
 DEFECTDOJO_EXTERNAL_FQDN="aspm.${DOMAIN}"
-REGISTRY_FQDN="registry.${DOMAIN}"
 REPO_URL="https://github.com/DefectDojo/django-DefectDojo.git"
 
 if container_exists "$DEFECTDOJO_CONTAINER"; then
@@ -229,66 +230,50 @@ urllib.request.urlopen(req, context=ctx, timeout=30)
 "
 fi
 
-# --- Vendor-images retrofit: route DefectDojo's own images through the
-# same quarantine->trusted pipeline application images use, then run from
-# `trusted` instead of pulling postgres/valkey directly or running the
-# just-built django/nginx images straight off the local build. Checked
-# against the RUNNING containers' actual images, not just compose file
-# text (see registry/10-install.sh's identical fix for why: a prior run
-# can rewrite the file and then fail before `up -d` runs, leaving the
-# file and the running containers disagreeing).
-DEFECTDOJO_IMAGE_COUNT=6  # nginx, uwsgi, celerybeat, celeryworker, postgres, valkey (initializer is one-shot, excluded)
-RUNNING_FROM_TRUSTED="$(incus exec "$DEFECTDOJO_CONTAINER" -- bash -c "cd /opt/defectdojo && docker compose ps --format '{{.Image}}' | grep -c '${REGISTRY_FQDN}/trusted/' || true")"
-log "checking whether defectdojo's containers are already running from trusted (${RUNNING_FROM_TRUSTED:-0}/${DEFECTDOJO_IMAGE_COUNT})"
-if [ "${RUNNING_FROM_TRUSTED:-0}" -eq "$DEFECTDOJO_IMAGE_COUNT" ]; then
-    log "defectdojo's containers already run from trusted, skipping vendor-images retrofit"
+# --- Repoint: once .github/workflows/vendor-images-ghcr.yml (postgres,
+# valkey) and .github/workflows/defectdojo-images-ghcr.yml (django,
+# nginx, built from source there since they have no upstream reference
+# to pull) have scanned, evaluated, keylessly signed, and published all
+# 4 of DefectDojo's distinct images to GHCR, adopt them here. Replaces
+# the old Harbor-based backfill (import+promote into `trusted`,
+# including the local-build variant) entirely -- see vault/10-install.sh
+# and idp/10-install.sh's own equivalent comments for why there's no
+# separate "promote" step to trigger from this side anymore.
+#
+# Checked against the RUNNING containers' actual images, not just
+# compose file text — a prior run could rewrite the file and then fail
+# before `up -d` runs, leaving the file and the running containers
+# disagreeing. 6 compose services (nginx, uwsgi, celerybeat,
+# celeryworker, postgres, valkey; initializer is one-shot, excluded)
+# share only 4 distinct images (uwsgi/celerybeat/celeryworker all run
+# the django image) — checking service count, not distinct-image count,
+# matches the old code's own counting convention.
+DEFECTDOJO_IMAGE_COUNT=6
+RUNNING_FROM_GHCR="$(incus exec "$DEFECTDOJO_CONTAINER" -- bash -c "cd /opt/defectdojo && docker compose ps --format '{{.Image}}' | grep -c '^ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/' || true")"
+log "checking whether defectdojo's containers are already running from GHCR (${RUNNING_FROM_GHCR:-0}/${DEFECTDOJO_IMAGE_COUNT})"
+if [ "${RUNNING_FROM_GHCR:-0}" -eq "$DEFECTDOJO_IMAGE_COUNT" ]; then
+    log "defectdojo's containers already run from GHCR, skipping repoint"
 else
-    log "importing and promoting defectdojo's sidecar images (postgres, valkey)"
-    ../registry/import-and-promote-vendor-images.sh defectdojo
+    incus exec "$DEFECTDOJO_CONTAINER" -- command -v skopeo >/dev/null 2>&1 || \
+        incus exec "$DEFECTDOJO_CONTAINER" -- bash -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y skopeo'
 
-    # The django/uwsgi/celerybeat/celeryworker/initializer services all
-    # share one built image; nginx is the other. Both are tagged locally
-    # under DefectDojo's own upstream-style names — import-and-promote-
-    # local-image.sh's own already_promoted() check means this is a no-op
-    # (no rebuild, no re-promote attempt against trusted's immutable tags)
-    # whenever this exact version has already been promoted before, which
-    # is what lets a same-version re-run skip straight to the repoint below
-    # without ever needing `docker compose build` again.
-    log "importing and promoting defectdojo's own built images (django, nginx)"
-    ../registry/import-and-promote-local-image.sh "$DEFECTDOJO_CONTAINER" \
-        "defectdojo/defectdojo-django:${DEFECTDOJO_VERSION}" "defectdojo-django:${DEFECTDOJO_VERSION}"
-    ../registry/import-and-promote-local-image.sh "$DEFECTDOJO_CONTAINER" \
-        "defectdojo/defectdojo-nginx:${DEFECTDOJO_VERSION}" "defectdojo-nginx:${DEFECTDOJO_VERSION}"
-
-    # Unlike Harbor's own repoint (registry/10-install.sh), defectdojo
-    # cannot `docker login`/`docker compose pull` from registry.home.arap
-    # at all — confirmed live ("context deadline exceeded"): mgmt-zone
-    # containers have no path into cicd-trusted:443, only the ingress zone
-    # does (see ingress/10-install.sh's ACL exception). So every image
-    # trusted needs to end up here via export-trusted-image.sh (docker
-    # save/load over `incus file`, not the network) BEFORE the repoint,
-    # and `docker compose pull` is skipped entirely afterward — compose's
-    # default pull_policy is "missing", so `up -d` uses what's already
-    # tagged locally and never tries to reach the registry itself.
-    log "fetching trusted images for defectdojo via the registry container (defectdojo itself has no network path to it)"
-    ../registry/export-trusted-image.sh "defectdojo-django:${DEFECTDOJO_VERSION}" "$DEFECTDOJO_CONTAINER"
-    ../registry/export-trusted-image.sh "defectdojo-nginx:${DEFECTDOJO_VERSION}" "$DEFECTDOJO_CONTAINER"
-    for entry in $VENDOR_IMAGES; do
-        entry_service="${entry%%:*}"
-        [ "$entry_service" = "defectdojo" ] || continue
-        rest="${entry#*:}"
-        image_name="${rest%%:*}"
-        upstream_ref="${rest#*:}"
-        tag="${upstream_ref##*:}"
-        ../registry/export-trusted-image.sh "${image_name}:${tag}" "$DEFECTDOJO_CONTAINER"
+    # A container not yet running from GHCR doesn't mean GHCR actually
+    # HAS every image needed to repoint to -- self-promotion in either
+    # GHCR pipeline can legitimately reject/error (a real CVE, correct
+    # behavior), and attempting the repoint anyway tries to pull
+    # references that don't exist, tearing the running stack down for
+    # nothing. django/nginx come from defectdojo-images-ghcr.yml
+    # (pinned to DEFECTDOJO_VERSION), postgres/valkey from
+    # vendor_images.env's own tags.
+    declare -A DD_GHCR_DIGESTS
+    declare -A DD_GHCR_TAGS
+    for image_name in defectdojo-django defectdojo-nginx; do
+        digest="$(incus exec "$DEFECTDOJO_CONTAINER" -- skopeo inspect --format '{{.Digest}}' "docker://ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/${image_name}:${DEFECTDOJO_VERSION}" 2>/dev/null || true)"
+        if [ -n "$digest" ]; then
+            DD_GHCR_DIGESTS["$image_name"]="$digest"
+            DD_GHCR_TAGS["$image_name"]="$DEFECTDOJO_VERSION"
+        fi
     done
-
-    log "repointing defectdojo's compose file to reference trusted"
-    incus exec "$DEFECTDOJO_CONTAINER" -- sed -i \
-        -e "s|image: \"defectdojo/defectdojo-django:\${DJANGO_VERSION:-latest}\"|image: \"${REGISTRY_FQDN}/trusted/defectdojo-django:\${DJANGO_VERSION:-latest}\"|" \
-        -e "s|image: \"defectdojo/defectdojo-nginx:\${NGINX_VERSION:-latest}\"|image: \"${REGISTRY_FQDN}/trusted/defectdojo-nginx:\${NGINX_VERSION:-latest}\"|" \
-        /opt/defectdojo/docker-compose.yml
-
     for entry in $VENDOR_IMAGES; do
         entry_service="${entry%%:*}"
         [ "$entry_service" = "defectdojo" ] || continue
@@ -296,31 +281,73 @@ else
         image_name="${rest%%:*}"
         upstream_ref="${rest#*:}"
         tag="${upstream_ref##*:}"
+        digest="$(incus exec "$DEFECTDOJO_CONTAINER" -- skopeo inspect --format '{{.Digest}}' "docker://ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/${image_name}:${tag}" 2>/dev/null || true)"
+        if [ -n "$digest" ]; then
+            DD_GHCR_DIGESTS["$image_name"]="$digest"
+            DD_GHCR_TAGS["$image_name"]="$tag"
+        fi
+    done
+    DD_GHCR_COUNT="${#DD_GHCR_DIGESTS[@]}"
+    log "checking whether GHCR actually has all 4 of defectdojo's own images yet (${DD_GHCR_COUNT}/4)"
+    if [ "$DD_GHCR_COUNT" -ne 4 ]; then
+        log "GHCR doesn't have all of defectdojo's own images yet — skipping repoint for now (re-run this script once both GHCR pipelines have published everything)"
+    else
+        log "verifying defectdojo's own GHCR images before adopting them"
+        install_cosign_syft "$DEFECTDOJO_CONTAINER"
+        for image_name in "${!DD_GHCR_DIGESTS[@]}"; do
+            verify_keyless_signature "$DEFECTDOJO_CONTAINER" "ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/${image_name}@${DD_GHCR_DIGESTS[$image_name]}"
+        done
+
+        log "repointing defectdojo's compose file to reference GHCR"
         incus exec "$DEFECTDOJO_CONTAINER" -- sed -i \
-            "s|image: ${upstream_ref}\(@sha256:[a-f0-9]*\)\?|image: ${REGISTRY_FQDN}/trusted/${image_name}:${tag}|" \
+            -e "s|image: \"defectdojo/defectdojo-django:\${DJANGO_VERSION:-latest}\"|image: \"ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/defectdojo-django:\${DJANGO_VERSION:-latest}\"|" \
+            -e "s|image: \"defectdojo/defectdojo-nginx:\${NGINX_VERSION:-latest}\"|image: \"ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/defectdojo-nginx:\${NGINX_VERSION:-latest}\"|" \
             /opt/defectdojo/docker-compose.yml
-    done
 
-    log "recreating defectdojo's stack (images already local via the export step above, no pull needed or possible)"
-    # Retries once on failure: docker compose recreating several services
-    # at once can lose a rename-then-recreate race on a container name
-    # (confirmed live -- "up -d" failed with "name ... already in use by
-    # container <id>", where <id> was that exact service's own
-    # just-renamed old container, not yet fully torn down when compose
-    # tried to create the replacement under the original name). The old
-    # container does finish being removed moments later regardless of
-    # this command's own exit code, so simply re-running the identical,
-    # idempotent command resolves it without needing to hand-diagnose or
-    # manually clean up orphaned containers.
-    incus exec "$DEFECTDOJO_CONTAINER" -- bash -c 'cd /opt/defectdojo && docker compose -f docker-compose.yml -f docker-compose.override.https.yml up -d' \
-        || incus exec "$DEFECTDOJO_CONTAINER" -- bash -c 'cd /opt/defectdojo && docker compose -f docker-compose.yml -f docker-compose.override.https.yml up -d'
+        for entry in $VENDOR_IMAGES; do
+            entry_service="${entry%%:*}"
+            [ "$entry_service" = "defectdojo" ] || continue
+            rest="${entry#*:}"
+            image_name="${rest%%:*}"
+            upstream_ref="${rest#*:}"
+            tag="${upstream_ref##*:}"
+            incus exec "$DEFECTDOJO_CONTAINER" -- sed -i \
+                "s|image: ${upstream_ref}\(@sha256:[a-f0-9]*\)\?|image: ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/${image_name}:${tag}|" \
+                /opt/defectdojo/docker-compose.yml
+        done
 
-    log "waiting for defectdojo to come back up"
-    for _ in $(seq 1 30); do
-        code="$(incus exec "$DEFECTDOJO_CONTAINER" -- curl -sk -o /dev/null -w '%{http_code}' "https://${DEFECTDOJO_FQDN}/login" || true)"
-        [ "$code" = "200" ] && break
-        sleep 3
-    done
+        # A plain docker pull per image, not the old incus-file/skopeo
+        # relay -- confirmed live (same smoke test as vault's and idp's
+        # own cutovers) this container has ordinary internet egress to
+        # ghcr.io; only Harbor's own ingress into cicd-trusted was ever
+        # restricted, not egress out of mgmt.
+        log "pulling defectdojo's own images directly from GHCR"
+        for image_name in "${!DD_GHCR_DIGESTS[@]}"; do
+            incus exec "$DEFECTDOJO_CONTAINER" -- docker pull -q "ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/${image_name}:${DD_GHCR_TAGS[$image_name]}" >/dev/null
+        done
+
+        log "recreating defectdojo's stack"
+        # Retries once on failure: docker compose recreating several
+        # services at once can lose a rename-then-recreate race on a
+        # container name (confirmed live -- "up -d" failed with "name
+        # ... already in use by container <id>", where <id> was that
+        # exact service's own just-renamed old container, not yet fully
+        # torn down when compose tried to create the replacement under
+        # the original name). The old container does finish being
+        # removed moments later regardless of this command's own exit
+        # code, so simply re-running the identical, idempotent command
+        # resolves it without needing to hand-diagnose or manually clean
+        # up orphaned containers.
+        incus exec "$DEFECTDOJO_CONTAINER" -- bash -c 'cd /opt/defectdojo && docker compose -f docker-compose.yml -f docker-compose.override.https.yml up -d' \
+            || incus exec "$DEFECTDOJO_CONTAINER" -- bash -c 'cd /opt/defectdojo && docker compose -f docker-compose.yml -f docker-compose.override.https.yml up -d'
+
+        log "waiting for defectdojo to come back up"
+        for _ in $(seq 1 30); do
+            code="$(incus exec "$DEFECTDOJO_CONTAINER" -- curl -sk -o /dev/null -w '%{http_code}' "https://${DEFECTDOJO_FQDN}/login" || true)"
+            [ "$code" = "200" ] && break
+            sleep 3
+        done
+    fi
 fi
 
 log "done. UI: https://${DEFECTDOJO_EXTERNAL_FQDN} (via ingress, LAN-reachable) — admin password in /root/defectdojo-admin-password inside '$DEFECTDOJO_CONTAINER' (600, root-only, never committed)"

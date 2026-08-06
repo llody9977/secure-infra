@@ -27,12 +27,13 @@ source ../../../config/dns/hosts.env
 source ../../../config/idp.env
 source ../../../config/vault.env
 source ../../../config/vendor_images.env
+source ../../../config/runner.env
+source ../../../config/cosign.env
 
 IDP_CONTAINER="idp"
 IDP_ZONE="$(host_entry_for "$IDP_CONTAINER" | cut -d: -f1)"
 IDP_ADDRESS="$(resolve_host_ip "$IDP_CONTAINER")"
 IDP_FQDN="idp.${DOMAIN}"
-REGISTRY_FQDN="registry.${DOMAIN}"
 
 if container_exists "$IDP_CONTAINER"; then
     log "container '$IDP_CONTAINER' already exists, skipping create"
@@ -251,50 +252,39 @@ rm -f "$TMP_TOKEN_FILE"
 
 fi  # end of "$idp_already_installed" = false — fresh-install-only steps
 
-# --- Backfill: import + promote idp's own 3 images (server, postgres,
-# redis) into Harbor's `trusted` project, then repoint /opt/idp/.env to
-# pull from there — same one-time pattern already used for Harbor's own
-# v2.15.2 backfill and Vault's own image (see registry/10-install.sh and
-# vault/10-install.sh). idp has no bootstrap exception of its own for the
-# images themselves (Vault and Harbor both already exist by the time idp
-# deploys) — but the scan step of import-and-promote-vendor-images.sh
-# still hard-requires DefectDojo, which deploys AFTER idp in this round's
-# dependency order (DefectDojo needs Harbor's trusted for its own
-# sidecars). Same "not yet deployed, skip for now" guard as Harbor's and
-# Vault's own equivalent backfills.
-if ! container_exists "defectdojo"; then
-    log "defectdojo not yet deployed — skipping authentik's own vendor-image backfill for now (re-run this script after defectdojo/10-install.sh)"
-else
-    log "importing and promoting authentik's own vendor images"
-    # Not fatal on a non-zero exit: import-and-promote-vendor-images.sh
-    # exits 1 whenever an image is rejected or errors, but that's a
-    # correct outcome (a real CVE), not a bug -- see registry/10-
-    # install.sh's own equivalent comment, where this was hit live on
-    # Harbor's own bootstrap-version images. The repoint-check right
-    # below already tolerates "not promoted yet" on its own.
-    (cd ../registry && ./import-and-promote-vendor-images.sh idp) || log "some of authentik's own vendor images were rejected or errored (see above) -- not fatal, repoint will simply stay on the current image set for whatever didn't make it into trusted"
-
+# --- Repoint: once .github/workflows/vendor-images-ghcr.yml has
+# scanned, evaluated, keylessly signed, and published authentik's own 3
+# images (server, postgres, redis) to GHCR, adopt them here. Replaces
+# the old Harbor-based backfill (import+promote into `trusted`)
+# entirely -- see vault/10-install.sh's own equivalent comment for why
+# there's no separate "promote" step to trigger from this side anymore,
+# and no DefectDojo-existence guard either (the old guard only existed
+# because the Harbor-side scan step hard-required DefectDojo's API;
+# GHCR publication has no such dependency).
+#
 # Checked against the actual running containers' images, not the .env
-# file's text — same reasoning as Harbor's and Vault's own equivalent
-# checks: a prior run could rewrite the file and then fail before
-# `docker compose up -d` ever ran, leaving the file saying "trusted"
-# while the containers are still on the old images. Requires all 3,
-# not just one — a partial repoint would otherwise look "done" and never
+# file's text — a prior run could rewrite the file and then fail before
+# `docker compose up -d` ever ran, leaving the file saying "ghcr.io/..."
+# while the containers are still on the old images. Requires all 3, not
+# just one — a partial repoint would otherwise look "done" and never
 # finish.
 IDP_IMAGE_COUNT="$(echo "$VENDOR_IMAGES" | grep -c '^idp:')"
-IDP_RUNNING_FROM_TRUSTED="$(incus exec "$IDP_CONTAINER" -- bash -c "cd /opt/idp && docker compose ps --format '{{.Image}}' | grep -c '${REGISTRY_FQDN}/trusted/' || true")"
-log "checking whether authentik's containers are already running from trusted (${IDP_RUNNING_FROM_TRUSTED:-0}/${IDP_IMAGE_COUNT})"
-if [ "${IDP_RUNNING_FROM_TRUSTED:-0}" -eq "$IDP_IMAGE_COUNT" ]; then
-    log "authentik's containers already run from trusted, skipping repoint"
+IDP_RUNNING_FROM_GHCR="$(incus exec "$IDP_CONTAINER" -- bash -c "cd /opt/idp && docker compose ps --format '{{.Image}}' | grep -c '^ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/' || true")"
+log "checking whether authentik's containers are already running from GHCR (${IDP_RUNNING_FROM_GHCR:-0}/${IDP_IMAGE_COUNT})"
+if [ "${IDP_RUNNING_FROM_GHCR:-0}" -eq "$IDP_IMAGE_COUNT" ]; then
+    log "authentik's containers already run from GHCR, skipping repoint"
 else
-    # A container not yet running from trusted doesn't mean trusted
-    # actually HAS every image needed to repoint to -- confirmed live on
-    # Harbor's own equivalent bug: self-promotion above can legitimately
-    # reject/error (a real CVE, correct behavior) for some images, and
-    # attempting the repoint anyway tries to pull references that don't
-    # exist in trusted, tearing the running stack down for nothing.
-    HARBOR_ADMIN_PASSWORD="$(incus exec registry -- cat /root/harbor-admin-password)"
-    IDP_TRUSTED_COUNT=0
+    incus exec "$IDP_CONTAINER" -- command -v skopeo >/dev/null 2>&1 || \
+        incus exec "$IDP_CONTAINER" -- bash -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y skopeo'
+
+    # A container not yet running from GHCR doesn't mean GHCR actually
+    # HAS every image needed to repoint to -- self-promotion in the GHCR
+    # pipeline can legitimately reject/error (a real CVE, correct
+    # behavior) for some images, and attempting the repoint anyway tries
+    # to pull references that don't exist, tearing the running stack
+    # down for nothing.
+    declare -A IDP_GHCR_DIGESTS
+    IDP_GHCR_COUNT=0
     for entry in $VENDOR_IMAGES; do
         entry_service="${entry%%:*}"
         [ "$entry_service" = "idp" ] || continue
@@ -302,70 +292,74 @@ else
         image_name="${rest%%:*}"
         upstream_ref="${rest#*:}"
         tag="${upstream_ref##*:}"
-        code="$(incus exec registry -- curl -sk -o /dev/null -w '%{http_code}' \
-            -u "admin:${HARBOR_ADMIN_PASSWORD}" \
-            "https://${REGISTRY_FQDN}/api/v2.0/projects/trusted/repositories/${image_name}/artifacts/${tag}")"
-        [ "$code" = "200" ] && IDP_TRUSTED_COUNT=$((IDP_TRUSTED_COUNT + 1))
+        digest="$(incus exec "$IDP_CONTAINER" -- skopeo inspect --format '{{.Digest}}' "docker://ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/${image_name}:${tag}" 2>/dev/null || true)"
+        if [ -n "$digest" ]; then
+            IDP_GHCR_DIGESTS["$image_name"]="$digest"
+            IDP_GHCR_COUNT=$((IDP_GHCR_COUNT + 1))
+        fi
     done
-    log "checking whether trusted actually has all of authentik's own images yet (${IDP_TRUSTED_COUNT}/${IDP_IMAGE_COUNT})"
-    if [ "$IDP_TRUSTED_COUNT" -ne "$IDP_IMAGE_COUNT" ]; then
-        log "trusted doesn't have all of authentik's own images yet — skipping repoint for now (re-run this script once every image has been promoted)"
+    log "checking whether GHCR actually has all of authentik's own images yet (${IDP_GHCR_COUNT}/${IDP_IMAGE_COUNT})"
+    if [ "$IDP_GHCR_COUNT" -ne "$IDP_IMAGE_COUNT" ]; then
+        log "GHCR doesn't have all of authentik's own images yet — skipping repoint for now (re-run this script once vendor-images-ghcr.yml has published all of them)"
     else
-    log "repointing authentik's own .env to pull from trusted"
+        # Verify BEFORE this script ever repoints/restarts authentik on
+        # these images -- a failure here aborts (set -e) before anything
+        # about the running stack changes.
+        log "verifying authentik's own GHCR images before adopting them"
+        install_cosign_syft "$IDP_CONTAINER"
+        for image_name in "${!IDP_GHCR_DIGESTS[@]}"; do
+            verify_keyless_signature "$IDP_CONTAINER" "ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/${image_name}@${IDP_GHCR_DIGESTS[$image_name]}"
+        done
 
-    # Tags derived from config/vendor_images.env itself (not hardcoded
-    # here a second time) so there's exactly one place to update when any
-    # of idp's 3 pinned versions change, matching Harbor's own equivalent
-    # loop in registry/10-install.sh.
-    SED_ARGS=()
-    for entry in $VENDOR_IMAGES; do
-        entry_service="${entry%%:*}"
-        [ "$entry_service" = "idp" ] || continue
-        rest="${entry#*:}"
-        image_name="${rest%%:*}"
-        upstream_ref="${rest#*:}"
-        tag="${upstream_ref##*:}"
-        case "$image_name" in
-            authentik-server)
-                SED_ARGS+=(-e "s|^AUTHENTIK_IMAGE=.*|AUTHENTIK_IMAGE=${REGISTRY_FQDN}/trusted/${image_name}|")
-                SED_ARGS+=(-e "s|^AUTHENTIK_TAG=.*|AUTHENTIK_TAG=${tag}|")
-                ;;
-            authentik-postgres)
-                SED_ARGS+=(-e "s|^POSTGRES_IMAGE=.*|POSTGRES_IMAGE=${REGISTRY_FQDN}/trusted/${image_name}:${tag}|")
-                ;;
-            authentik-redis)
-                SED_ARGS+=(-e "s|^REDIS_IMAGE=.*|REDIS_IMAGE=${REGISTRY_FQDN}/trusted/${image_name}:${tag}|")
-                ;;
-        esac
-    done
-    incus exec "$IDP_CONTAINER" -- sed -i "${SED_ARGS[@]}" /opt/idp/.env
+        log "repointing authentik's own .env to pull from GHCR"
+        # Tags derived from config/vendor_images.env itself (not
+        # hardcoded here a second time) so there's exactly one place to
+        # update when any of idp's 3 pinned versions change.
+        SED_ARGS=()
+        for entry in $VENDOR_IMAGES; do
+            entry_service="${entry%%:*}"
+            [ "$entry_service" = "idp" ] || continue
+            rest="${entry#*:}"
+            image_name="${rest%%:*}"
+            upstream_ref="${rest#*:}"
+            tag="${upstream_ref##*:}"
+            case "$image_name" in
+                authentik-server)
+                    SED_ARGS+=(-e "s|^AUTHENTIK_IMAGE=.*|AUTHENTIK_IMAGE=ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/${image_name}|")
+                    SED_ARGS+=(-e "s|^AUTHENTIK_TAG=.*|AUTHENTIK_TAG=${tag}|")
+                    ;;
+                authentik-postgres)
+                    SED_ARGS+=(-e "s|^POSTGRES_IMAGE=.*|POSTGRES_IMAGE=ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/${image_name}:${tag}|")
+                    ;;
+                authentik-redis)
+                    SED_ARGS+=(-e "s|^REDIS_IMAGE=.*|REDIS_IMAGE=ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/${image_name}:${tag}|")
+                    ;;
+            esac
+        done
+        incus exec "$IDP_CONTAINER" -- sed -i "${SED_ARGS[@]}" /opt/idp/.env
 
-    # Not a direct docker login/pull from inside the idp container:
-    # confirmed live (timeout connecting to registry.home.arap) that idp
-    # sits in the mgmt zone same as vault/defectdojo, with the identical
-    # network restriction already documented in export-trusted-image.sh's
-    # own header comment. Fetching each of idp's 3 images individually via
-    # the same incus-file-based export mechanism already built for
-    # defectdojo/vault instead of a direct pull.
-    log "fetching authentik's new images via export-trusted-image.sh (idp has no direct network path to harbor)"
-    for entry in $VENDOR_IMAGES; do
-        entry_service="${entry%%:*}"
-        [ "$entry_service" = "idp" ] || continue
-        rest="${entry#*:}"
-        image_name="${rest%%:*}"
-        upstream_ref="${rest#*:}"
-        tag="${upstream_ref##*:}"
-        (cd ../registry && ./export-trusted-image.sh "${image_name}:${tag}" "$IDP_CONTAINER")
-    done
-    incus exec "$IDP_CONTAINER" -- bash -c 'cd /opt/idp && docker compose up -d'
+        # A plain docker pull per image, not the old incus-file/skopeo
+        # relay -- confirmed live (same smoke test as vault's own
+        # cutover) this container has ordinary internet egress to
+        # ghcr.io; only Harbor's own ingress into cicd-trusted was ever
+        # restricted, not egress out of mgmt.
+        for entry in $VENDOR_IMAGES; do
+            entry_service="${entry%%:*}"
+            [ "$entry_service" = "idp" ] || continue
+            rest="${entry#*:}"
+            image_name="${rest%%:*}"
+            upstream_ref="${rest#*:}"
+            tag="${upstream_ref##*:}"
+            incus exec "$IDP_CONTAINER" -- docker pull -q "ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/${image_name}:${tag}" >/dev/null
+        done
+        incus exec "$IDP_CONTAINER" -- bash -c 'cd /opt/idp && docker compose up -d'
 
-    log "waiting for authentik to come back up on the trusted images"
-    for _ in $(seq 1 60); do
-        code="$(incus exec "$IDP_CONTAINER" -- curl -sk -o /dev/null -w '%{http_code}' https://localhost:9443/-/health/ready/ || true)"
-        [ "$code" = "200" ] && break
-        sleep 5
-    done
-    fi
+        log "waiting for authentik to come back up on the GHCR images"
+        for _ in $(seq 1 60); do
+            code="$(incus exec "$IDP_CONTAINER" -- curl -sk -o /dev/null -w '%{http_code}' https://localhost:9443/-/health/ready/ || true)"
+            [ "$code" = "200" ] && break
+            sleep 5
+        done
     fi
 fi
 
