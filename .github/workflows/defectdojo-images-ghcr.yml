@@ -139,4 +139,3 @@ jobs:
               echo "::warning::could not set ${IMAGE_NAME} package visibility to public via API -- set it manually under the package's own Settings"
             fi
           done
-          VERSION: ${{ steps.check.outputs.version }}
