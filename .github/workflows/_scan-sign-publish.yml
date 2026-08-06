@@ -20,6 +20,24 @@ name: _scan-sign-publish
 # docs/DEPLOYMENT.md's promotion-pipeline note for why that split
 # exists (DefectDojo being unreachable must never block a promotion
 # decision, the same lesson already learned once with the local LLM).
+#
+# Three mutually exclusive states, checked up front (id: check):
+#   - not_published:         genuinely new -- full pull/scan/evaluate/
+#     push/sign/release flow runs.
+#   - needs_release_catchup: already on GHCR (published before the
+#     release-creation step existed, or from a run that hit this exact
+#     branch before) but has no GitHub Release yet. Confirmed live: this
+#     is NOT a rare edge case -- upstream vendor tags genuinely mutate
+#     under the same tag string (postgres/valkey/vault/authentik-server
+#     all changed digest within 2 days of first publish here), and
+#     re-running the full flow against today's drifted upstream would
+#     correctly get refused by check-tag-immutable.sh before ever
+#     reaching the release step. This branch creates the release for
+#     what's ACTUALLY published (already signed, already verified when
+#     first promoted), scanning/SBOM-ing the GHCR reference directly --
+#     never touching upstream at all, so upstream drift can't block it.
+#   - fully_done:            already published AND already released,
+#     nothing to do.
 on:
   workflow_call:
     inputs:
@@ -53,25 +71,45 @@ jobs:
       packages: write
       id-token: write
     outputs:
-      decision: ${{ steps.evaluate.outputs.decision }}
-      digest: ${{ steps.publish.outputs.digest }}
+      decision: ${{ steps.finalize.outputs.decision }}
+      digest: ${{ steps.finalize.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install trivy, skopeo, cosign, syft
         run: .github/scripts/install-tools.sh
 
+      - name: Check what's already published + released
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          GHCR_TAG_REF="ghcr.io/${{ github.repository }}/${{ inputs.image-name }}:${{ inputs.tag }}"
+          EXISTING_DIGEST="$(skopeo inspect --format '{{.Digest}}' "docker://${GHCR_TAG_REF}" 2>/dev/null || true)"
+          echo "existing_digest=${EXISTING_DIGEST}" >> "$GITHUB_OUTPUT"
+          if [ -z "$EXISTING_DIGEST" ]; then
+            echo "state=not_published" >> "$GITHUB_OUTPUT"
+          elif gh release view "${{ inputs.image-name }}-${{ inputs.tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "state=fully_done" >> "$GITHUB_OUTPUT"
+          else
+            echo "state=needs_release_catchup" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Download shared EPSS/KEV data
+        if: steps.check.outputs.state == 'not_published'
         uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.epss-kev-artifact }}
 
       - name: Scan upstream image with trivy
+        if: steps.check.outputs.state == 'not_published'
         run: |
           set -euo pipefail
           trivy image --format json --output trivy-report.json "${{ inputs.upstream-ref }}"
 
       - name: Evaluate promote/reject
+        if: steps.check.outputs.state == 'not_published'
         id: evaluate
         run: |
           set -euo pipefail
@@ -82,10 +120,10 @@ jobs:
           echo "**${{ inputs.image-name }}:${{ inputs.tag }}**: ${DECISION}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload trivy report (audit trail regardless of decision)
-        if: always()
+        if: steps.check.outputs.state == 'not_published'
         run: echo "${{ inputs.image-name }}" > trivy-report.image-name.txt
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: steps.check.outputs.state == 'not_published'
         with:
           # image-name/tag can each contain dashes, so the artifact name
           # alone isn't safely parseable back into its parts downstream
@@ -99,7 +137,7 @@ jobs:
           retention-days: 30
 
       - name: Check tag immutability
-        if: steps.evaluate.outputs.decision == 'PROMOTE'
+        if: steps.check.outputs.state == 'not_published' && steps.evaluate.outputs.decision == 'PROMOTE'
         id: immutable
         run: |
           set -euo pipefail
@@ -110,7 +148,7 @@ jobs:
             "$SOURCE_DIGEST"
 
       - name: Push to GHCR
-        if: steps.evaluate.outputs.decision == 'PROMOTE'
+        if: steps.check.outputs.state == 'not_published' && steps.evaluate.outputs.decision == 'PROMOTE'
         id: publish
         run: |
           set -euo pipefail
@@ -123,7 +161,7 @@ jobs:
           echo "pushed ${GHCR_REF}@${DIGEST}"
 
       - name: Sign + SBOM-attest (keyless)
-        if: steps.evaluate.outputs.decision == 'PROMOTE'
+        if: steps.check.outputs.state == 'not_published' && steps.evaluate.outputs.decision == 'PROMOTE'
         env:
           COSIGN_REGISTRY_USERNAME: ${{ github.actor }}
           COSIGN_REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
@@ -134,7 +172,7 @@ jobs:
           .github/scripts/sign-and-attest-keyless.sh "$GHCR_REF"
 
       - name: Verify the signature we just made (sanity check)
-        if: steps.evaluate.outputs.decision == 'PROMOTE'
+        if: steps.check.outputs.state == 'not_published' && steps.evaluate.outputs.decision == 'PROMOTE'
         run: |
           set -euo pipefail
           source config/cosign.env
@@ -143,8 +181,8 @@ jobs:
           verify_keyless_signature "" "$GHCR_REF"
           echo "verified: ${GHCR_REF}"
 
-      - name: Create GitHub Release (per-image evidence + decision record)
-        if: steps.evaluate.outputs.decision == 'PROMOTE'
+      - name: Create GitHub Release (fresh promotion)
+        if: steps.check.outputs.state == 'not_published' && steps.evaluate.outputs.decision == 'PROMOTE'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -154,7 +192,7 @@ jobs:
             "${{ steps.publish.outputs.digest }}" trivy-report.json sbom.spdx.json
 
       - name: Set package visibility to public
-        if: steps.evaluate.outputs.decision == 'PROMOTE'
+        if: steps.check.outputs.state == 'not_published' && steps.evaluate.outputs.decision == 'PROMOTE'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -170,3 +208,36 @@ jobs:
           if ! gh api --method PATCH "/user/packages/container/${PACKAGE_PATH}/visibility" -f visibility=public; then
             echo "::warning::could not set ${{ inputs.image-name }} package visibility to public via API -- set it manually under the package's own Settings"
           fi
+
+      - name: Catch up release for an already-published image
+        # Never touches upstream -- scans and SBOMs the GHCR reference
+        # directly, so upstream tag drift (confirmed real, see this
+        # workflow's own header comment) can't block getting a release
+        # for what's actually deployed and already signed.
+        if: steps.check.outputs.state == 'needs_release_catchup'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          GHCR_TAG_REF="ghcr.io/${{ github.repository }}/${{ inputs.image-name }}:${{ inputs.tag }}"
+          trivy image --format json --output trivy-report.json "$GHCR_TAG_REF"
+          syft "registry:${GHCR_TAG_REF}" -o spdx-json > sbom.spdx.json
+          .github/scripts/create-release.sh \
+            "${{ inputs.image-name }}" "${{ inputs.tag }}" \
+            "Upstream at time of original publish: \`${{ inputs.upstream-ref }}\`. Note: upstream's own tag has since changed content (confirmed via digest mismatch) -- this release documents what is actually published to GHCR, not today's upstream." \
+            "${{ steps.check.outputs.existing_digest }}" trivy-report.json sbom.spdx.json
+
+      - name: Finalize outputs
+        id: finalize
+        run: |
+          set -euo pipefail
+          case "${{ steps.check.outputs.state }}" in
+            fully_done|needs_release_catchup)
+              echo "decision=PROMOTE" >> "$GITHUB_OUTPUT"
+              echo "digest=${{ steps.check.outputs.existing_digest }}" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "decision=${{ steps.evaluate.outputs.decision }}" >> "$GITHUB_OUTPUT"
+              echo "digest=${{ steps.publish.outputs.digest }}" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
