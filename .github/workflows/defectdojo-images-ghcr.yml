@@ -162,6 +162,41 @@ jobs:
           retention-days: 30
           if-no-files-found: ignore
 
+      - name: Catch up releases for already-published images
+        # Runs unconditionally, independent of need_build -- an image
+        # can be on GHCR (published before this release-creation step
+        # existed, or from a run that hit the "already published,
+        # skipping" branch above) without ever having gotten a release.
+        # No rebuild needed: trivy and syft can both scan a registry
+        # reference directly, so this is a lightweight catch-up, not a
+        # rebuild-just-to-get-a-release. Already-just-released images
+        # from the loop above are idempotently skipped by
+        # create-release.sh's own existence check.
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for name in defectdojo-django defectdojo-nginx; do
+            GHCR_TAG_REF="ghcr.io/${{ github.repository }}/${name}:${VERSION}"
+            DIGEST="$(skopeo inspect --format '{{.Digest}}' "docker://${GHCR_TAG_REF}" 2>/dev/null || true)"
+            if [ -z "$DIGEST" ]; then
+              echo "${name}:${VERSION} isn't on GHCR yet (rejected or not yet built) -- nothing to release"
+              continue
+            fi
+            if gh release view "${name}-${VERSION}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              echo "${name}-${VERSION} already has a release, skipping"
+              continue
+            fi
+            echo "=== catching up ${name} ==="
+            trivy image --format json --output "trivy-report-${name}.json" "$GHCR_TAG_REF"
+            syft "registry:${GHCR_TAG_REF}" -o spdx-json > "sbom-${name}.spdx.json"
+            .github/scripts/create-release.sh \
+              "$name" "$VERSION" \
+              "Built from source: \`https://github.com/DefectDojo/django-DefectDojo.git@${VERSION}\` (commit-verified, see scripts/services/defectdojo/10-install.sh)" \
+              "$DIGEST" "trivy-report-${name}.json" "sbom-${name}.spdx.json"
+          done
+
   record-to-defectdojo:
     # Async, best-effort dashboard/history write -- same reasoning as
     # vendor-images-ghcr.yml's own equivalent job: never gates
