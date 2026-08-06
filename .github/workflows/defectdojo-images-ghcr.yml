@@ -1,0 +1,142 @@
+name: defectdojo-images-ghcr
+
+# DefectDojo's own two images (defectdojo-django, defectdojo-nginx) are
+# built from source (docker compose build against DefectDojo's own
+# upstream Dockerfiles, pinned by git tag + verified commit -- see
+# scripts/services/defectdojo/10-install.sh's own clone+build step),
+# not pulled from any existing upstream reference. That's a genuinely
+# different acquisition shape than _scan-sign-publish.yml handles (pull
+# an existing image, then scan/sign/publish it), so this is its own
+# workflow rather than a matrix entry: build here, then scan/evaluate/
+# sign/push exactly the same way, reusing the same shared scripts
+# (.github/scripts/evaluate-promote.sh, sign-and-attest-keyless.sh,
+# check-tag-immutable.sh) so the actual policy logic can't drift
+# between this workflow and the vendor-image one.
+#
+# NAMED INVARIANT, same as _scan-sign-publish.yml: nothing is ever
+# pushed to GHCR before the promote/reject decision. A REJECTed image
+# is never published.
+#
+# Skips the build entirely if both images are already published at the
+# currently-pinned DEFECTDOJO_VERSION (checked via skopeo inspect
+# against GHCR, mirroring the old already_promoted() check the
+# Harbor-based pipeline used) -- a version bump only ever happens via a
+# deliberate config change, so re-running this on an unchanged pin
+# should be a fast no-op, not a full rebuild+rescan.
+on:
+  schedule:
+    - cron: "0 9 * * 1" # weekly, offset from the other two GHCR workflows
+  workflow_dispatch: {}
+
+jobs:
+  build-scan-sign-publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install trivy, skopeo, cosign, syft
+        run: .github/scripts/install-tools.sh
+
+      - name: Check what's already published at the pinned version
+        id: check
+        run: |
+          set -euo pipefail
+          DEFECTDOJO_VERSION="$(grep -oP 'DEFECTDOJO_VERSION="\K[^"]+' config/defectdojo.env)"
+          echo "version=${DEFECTDOJO_VERSION}" >> "$GITHUB_OUTPUT"
+          NEED_BUILD=false
+          for name in defectdojo-django defectdojo-nginx; do
+            if skopeo inspect --format '{{.Digest}}' "docker://ghcr.io/${{ github.repository }}/${name}:${DEFECTDOJO_VERSION}" >/dev/null 2>&1; then
+              echo "${name}:${DEFECTDOJO_VERSION} already published, skipping it"
+            else
+              echo "${name}:${DEFECTDOJO_VERSION} not published yet"
+              NEED_BUILD=true
+            fi
+          done
+          echo "need_build=${NEED_BUILD}" >> "$GITHUB_OUTPUT"
+
+      - name: Clone and verify DefectDojo source
+        if: steps.check.outputs.need_build == 'true'
+        run: |
+          set -euo pipefail
+          DEFECTDOJO_COMMIT="$(grep -oP 'DEFECTDOJO_COMMIT="\K[^"]+' config/defectdojo.env)"
+          DEFECTDOJO_OS="$(grep -oP 'DEFECTDOJO_OS="\K[^"]+' config/defectdojo.env)"
+          git clone --branch "${{ steps.check.outputs.version }}" --depth 1 https://github.com/DefectDojo/django-DefectDojo.git defectdojo-src
+          cd defectdojo-src
+          actual_commit="$(git rev-parse HEAD)"
+          if [ "$actual_commit" != "$DEFECTDOJO_COMMIT" ]; then
+            echo "commit mismatch: expected $DEFECTDOJO_COMMIT, got $actual_commit" >&2
+            exit 1
+          fi
+          echo "DEFECTDOJO_OS=${DEFECTDOJO_OS}" >> "$GITHUB_ENV"
+
+      - name: Build images
+        if: steps.check.outputs.need_build == 'true'
+        working-directory: defectdojo-src
+        env:
+          DJANGO_VERSION: ${{ steps.check.outputs.version }}
+          NGINX_VERSION: ${{ steps.check.outputs.version }}
+        run: docker compose build
+
+      - name: Fetch EPSS + KEV data
+        if: steps.check.outputs.need_build == 'true'
+        run: |
+          set -euo pipefail
+          curl -sL --max-time 60 https://epss.cyentia.com/epss_scores-current.csv.gz -o epss_scores-current.csv.gz
+          curl -s --max-time 60 https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json -o known_exploited_vulnerabilities.json
+
+      - name: Scan, evaluate, sign, publish each built image
+        if: steps.check.outputs.need_build == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REPO_NAME="${GITHUB_REPOSITORY##*/}"
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "${{ secrets.GITHUB_TOKEN }}" | cosign login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+          for pair in "defectdojo-django:defectdojo/defectdojo-django" "defectdojo-nginx:defectdojo/defectdojo-nginx"; do
+            IMAGE_NAME="${pair%%:*}"
+            LOCAL_REF="${pair#*:}:${VERSION}"
+            GHCR_REF="ghcr.io/${{ github.repository }}/${IMAGE_NAME}:${VERSION}"
+
+            if ! docker image inspect "$LOCAL_REF" >/dev/null 2>&1; then
+              echo "${IMAGE_NAME}: already published (skipped build above), nothing to do"
+              continue
+            fi
+
+            echo "=== ${IMAGE_NAME} ==="
+            trivy image --format json --output "trivy-report-${IMAGE_NAME}.json" "$LOCAL_REF"
+
+            DECISION="$(.github/scripts/evaluate-promote.sh \
+              "$IMAGE_NAME" "trivy-report-${IMAGE_NAME}.json" \
+              epss_scores-current.csv.gz known_exploited_vulnerabilities.json)"
+            echo "**${IMAGE_NAME}:${VERSION}**: ${DECISION}" >> "$GITHUB_STEP_SUMMARY"
+
+            if [ "$DECISION" != "PROMOTE" ]; then
+              echo "${IMAGE_NAME} REJECTED -- not pushing"
+              continue
+            fi
+
+            docker tag "$LOCAL_REF" "$GHCR_REF"
+            docker push "$GHCR_REF"
+            DIGEST="$(skopeo inspect --format '{{.Digest}}' --creds "${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}" "docker://${GHCR_REF}")"
+            echo "pushed ${GHCR_REF}@${DIGEST}"
+
+            .github/scripts/sign-and-attest-keyless.sh "ghcr.io/${{ github.repository }}/${IMAGE_NAME}@${DIGEST}"
+
+            source config/cosign.env
+            source scripts/services/lib.sh
+            verify_keyless_signature "" "ghcr.io/${{ github.repository }}/${IMAGE_NAME}@${DIGEST}"
+            echo "verified: ghcr.io/${{ github.repository }}/${IMAGE_NAME}@${DIGEST}"
+
+            PACKAGE_PATH="${REPO_NAME}%2F${IMAGE_NAME}"
+            if ! gh api --method PATCH "/user/packages/container/${PACKAGE_PATH}/visibility" -f visibility=public; then
+              echo "::warning::could not set ${IMAGE_NAME} package visibility to public via API -- set it manually under the package's own Settings"
+            fi
+          done
+          VERSION: ${{ steps.check.outputs.version }}

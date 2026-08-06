@@ -19,6 +19,8 @@ source ../../../config/common.env
 source ../../../config/networks/zones.env
 source ../../../config/dns/hosts.env
 source ../../../config/vault.env
+source ../../../config/runner.env
+source ../../../config/cosign.env
 
 VAULT_CONTAINER="vault"
 VAULT_ZONE="$(host_entry_for "$VAULT_CONTAINER" | cut -d: -f1)"
@@ -26,7 +28,12 @@ VAULT_ADDRESS="$(resolve_host_ip "$VAULT_CONTAINER")"
 VAULT_FQDN="vault.${DOMAIN}"
 VAULT_URL="https://${VAULT_ADDRESS}:8200"
 VAULT_DOWNLOAD_URL="https://releases.hashicorp.com/vault/${VAULT_VERSION}/vault_${VAULT_VERSION}_linux_amd64.zip"
-REGISTRY_FQDN="registry.${DOMAIN}"
+# GITHUB_OWNER/GITHUB_REPO (config/runner.env) match exactly what
+# _scan-sign-publish.yml publishes under (github.repository resolves to
+# the same "<owner>/<repo>" string) -- this is the GHCR replacement for
+# the old registry.${DOMAIN}/trusted/vault ref, see the "Repoint" section
+# further down.
+GHCR_VAULT_REF="ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/vault:${VAULT_VERSION}"
 
 if container_exists "$VAULT_CONTAINER"; then
     log "container '$VAULT_CONTAINER' already exists, skipping create"
@@ -147,18 +154,18 @@ rm -f "$VAULT_HCL"
 
 # Vault's own server process now runs containerized. Image reference
 # defaults to pulling directly from Docker Hub — the same kind of
-# unavoidable first-bootstrap exception Harbor's own install already has
-# (see config/vendor_images.env's header comment): Vault is the very
-# first thing this whole stack deploys, so on a genuinely fresh install
-# there is no `registry.${DOMAIN}/trusted` project yet to pull from at
-# all. Once Harbor exists, a later section below backfills Vault's own
-# image into `trusted` and repoints this compose file at it — from then
-# on, re-running this script pulls from `trusted` like every other
-# vendor image.
+# unavoidable first-bootstrap exception this whole stack's GHCR pipeline
+# has too (see .github/workflows/vendor-images-ghcr.yml's own header
+# comment): Vault is the very first thing this stack deploys, so on a
+# genuinely fresh install there's no GHCR image published for it yet
+# either. Once the GHCR pipeline has scanned, signed, and published
+# vault:VERSION, a later section below repoints this compose file at
+# it — from then on, re-running this script pulls from GHCR like every
+# other vendor image.
 VAULT_IMAGE_REF="hashicorp/vault:${VAULT_VERSION}"
 if incus exec "$VAULT_CONTAINER" -- test -f /opt/vault/docker-compose.yml && \
-   incus exec "$VAULT_CONTAINER" -- grep -q "${REGISTRY_FQDN}/trusted/vault:" /opt/vault/docker-compose.yml 2>/dev/null; then
-    VAULT_IMAGE_REF="${REGISTRY_FQDN}/trusted/vault:${VAULT_VERSION}"
+   incus exec "$VAULT_CONTAINER" -- grep -q "${GHCR_VAULT_REF}" /opt/vault/docker-compose.yml 2>/dev/null; then
+    VAULT_IMAGE_REF="${GHCR_VAULT_REF}"
 fi
 
 log "writing vault's docker-compose file (image: ${VAULT_IMAGE_REF})"
@@ -202,17 +209,13 @@ rm -f "$VAULT_COMPOSE"
 # Determining the real UID/GID from the image itself (not hardcoding
 # "100:1000") so a future Vault version bump can't silently break this
 # if the image ever changes its internal user.
-# Conditional, not an unconditional pull every run: once VAULT_IMAGE_REF
-# is repointed to registry.home.arap/trusted/vault:VERSION (after the
-# one-time backfill below has run once), vault genuinely cannot reach
-# Harbor directly at all — same mgmt-zone network restriction already
-# documented at the backfill/repoint section further down, confirmed
-# live ("dial tcp ...:443: i/o timeout"). By the time VAULT_IMAGE_REF
-# says "trusted", the image is already present locally (loaded via
-# export-trusted-image.sh's skopeo-based mechanism during that same
-# backfill), so an unconditional pull here was never actually needed —
-# it happened to work on Docker Hub refs purely because those ARE
-# reachable, masking that this line was never zone-aware.
+# Conditional, not an unconditional pull every run: purely a caching
+# optimization now (skip a redundant pull if the image is already
+# present locally) -- confirmed live that this container has ordinary
+# internet egress to both Docker Hub and ghcr.io, so unlike the old
+# Harbor-based design there's no zone-restricted registry this needs to
+# route around; the "repoint" section further down does its own
+# keyless-verify-before-pull regardless of what this block does.
 if ! incus exec "$VAULT_CONTAINER" -- docker image inspect "$VAULT_IMAGE_REF" >/dev/null 2>&1; then
     incus exec "$VAULT_CONTAINER" -- docker pull -q "$VAULT_IMAGE_REF" >/dev/null
 fi
@@ -506,88 +509,56 @@ rm -f "$RENEW_TIMER"
 incus exec "$VAULT_CONTAINER" -- systemctl daemon-reload
 incus exec "$VAULT_CONTAINER" -- systemctl enable --now vault-cert-renew.timer
 
-# --- Backfill: import + promote Vault's own image into Harbor's
-# `trusted` project, then repoint the compose file above to pull from
-# there — the exact same one-time pattern already used for Harbor's own
-# v2.15.2 backfill (see registry/10-install.sh). Only actually runs once
-# Harbor exists and is responding: Vault is the very first thing this
-# whole stack deploys, so on a genuinely fresh install Harbor doesn't
-# exist yet the first time this script runs at all — that's the
-# unavoidable exception documented in config/vendor_images.env's header
-# comment, not a bug. Re-running this script again after registry/
-# 10-install.sh has completed is what actually triggers this section.
-REGISTRY_CONTAINER="registry"
-if ! container_exists "$REGISTRY_CONTAINER"; then
-    log "harbor not yet deployed — skipping vault's vendor-image backfill for now (re-run this script after registry/10-install.sh)"
-elif ! incus exec "$REGISTRY_CONTAINER" -- curl -sk -o /dev/null "https://127.0.0.1/api/v2.0/systeminfo"; then
-    log "harbor exists but isn't responding yet — skipping vault's vendor-image backfill for now"
-elif ! container_exists "defectdojo"; then
-    # The scan step of import-and-promote-vendor-images.sh hard-requires
-    # DefectDojo (26-scan-quarantine-image.sh fetches an API token from
-    # it) — but this repo's own dependency order deploys DefectDojo after
-    # Vault (DefectDojo needs Harbor's trusted project for its own
-    # sidecars, which in turn needed Vault). Same "not yet deployed, skip
-    # for now" pattern as the harbor checks above.
-    log "defectdojo not yet deployed — skipping vault's vendor-image backfill for now (re-run this script after defectdojo/10-install.sh)"
+# --- Repoint: once .github/workflows/vendor-images-ghcr.yml has
+# scanned, evaluated, keylessly signed, and published vault's own image
+# to GHCR, adopt it here. Replaces the old Harbor-based backfill
+# (import+promote into a `trusted` project) entirely -- there's no
+# separate "promote" step to trigger from this side anymore, since GHCR
+# publication only ever happens after that workflow's own inline
+# promote/reject gate already passed (see _scan-sign-publish.yml's own
+# ordering invariant). This section's only job is to notice a published,
+# signed image exists and verify+adopt it. Harmlessly skips on a
+# genuinely fresh install, the same way the old backfill did, until the
+# GHCR pipeline has actually run at least once.
+RUNNING_IMAGE="$(incus exec "$VAULT_CONTAINER" -- docker inspect vault --format '{{.Config.Image}}' 2>/dev/null || true)"
+if [ "$RUNNING_IMAGE" = "$GHCR_VAULT_REF" ]; then
+    log "vault's own container already runs from GHCR, skipping repoint"
 else
-    log "importing and promoting vault's own vendor image"
-    # Not fatal on a non-zero exit: import-and-promote-vendor-images.sh
-    # exits 1 whenever an image is rejected or errors, but that's a
-    # correct outcome (a real CVE), not a bug -- see registry/10-
-    # install.sh's own equivalent comment, where this was hit live on
-    # Harbor's own bootstrap-version images. The repoint-check right
-    # below already tolerates "not promoted yet" on its own.
-    (cd ../registry && ./import-and-promote-vendor-images.sh vault) || log "vault's own vendor image was rejected or errored (see above) -- not fatal, repoint will simply stay on the current image for now"
+    incus exec "$VAULT_CONTAINER" -- command -v skopeo >/dev/null 2>&1 || \
+        incus exec "$VAULT_CONTAINER" -- bash -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y skopeo'
 
-    # Checked against the actual running container's image, not the
-    # compose file's text — same reasoning as Harbor's own equivalent
-    # check: a prior run could rewrite the file and then fail before
-    # `docker compose up -d` ever ran, leaving the file saying "trusted"
-    # while the container is still on the old image.
-    RUNNING_IMAGE="$(incus exec "$VAULT_CONTAINER" -- docker inspect vault --format '{{.Config.Image}}' 2>/dev/null || true)"
-    if [ "$RUNNING_IMAGE" = "${REGISTRY_FQDN}/trusted/vault:${VAULT_VERSION}" ]; then
-        log "vault's own container already runs from trusted, skipping repoint"
+    GHCR_VAULT_DIGEST="$(incus exec "$VAULT_CONTAINER" -- skopeo inspect --format '{{.Digest}}' "docker://${GHCR_VAULT_REF}" 2>/dev/null || true)"
+    if [ -z "$GHCR_VAULT_DIGEST" ]; then
+        log "GHCR doesn't have vault's own image (${GHCR_VAULT_REF}) yet — skipping repoint for now (re-run this script once vendor-images-ghcr.yml has published it)"
     else
-        # A container not yet running from trusted doesn't mean trusted
-        # actually HAS the image to repoint to -- confirmed live on
-        # Harbor's own equivalent bug: self-promotion above can
-        # legitimately reject/error (a real CVE, correct behavior) and
-        # leave trusted without this image at all, and attempting the
-        # repoint anyway tears down the running container trying to pull
-        # a reference that doesn't exist yet.
-        HARBOR_ADMIN_PASSWORD="$(incus exec "$REGISTRY_CONTAINER" -- cat /root/harbor-admin-password)"
-        VAULT_TRUSTED_CODE="$(incus exec "$REGISTRY_CONTAINER" -- curl -sk -o /dev/null -w '%{http_code}' \
-            -u "admin:${HARBOR_ADMIN_PASSWORD}" \
-            "https://${REGISTRY_FQDN}/api/v2.0/projects/trusted/repositories/vault/artifacts/${VAULT_VERSION}")"
-        if [ "$VAULT_TRUSTED_CODE" != "200" ]; then
-            log "trusted doesn't have vault's own image yet — skipping repoint for now (re-run this script once it's been promoted)"
-        else
-        log "repointing vault's own compose file to pull from trusted"
-        incus exec "$VAULT_CONTAINER" -- sed -i \
-            "s|image: hashicorp/vault:${VAULT_VERSION}|image: ${REGISTRY_FQDN}/trusted/vault:${VAULT_VERSION}|" \
-            /opt/vault/docker-compose.yml
+        # Verify BEFORE this script ever repoints/restarts vault on this
+        # image -- same principle as the old export-trusted-image.sh's own
+        # verify-before-move discipline, just against Sigstore's public
+        # transparency log (Rekor) + Fulcio-issued cert instead of a
+        # Vault Transit key. A failure here aborts (set -e) before
+        # anything about the running container changes.
+        log "verifying vault's own GHCR image before adopting it"
+        install_cosign_syft "$VAULT_CONTAINER"
+        verify_keyless_signature "$VAULT_CONTAINER" "ghcr.io/${GITHUB_OWNER}/${GITHUB_REPO}/vault@${GHCR_VAULT_DIGEST}"
 
-        # Not a direct docker login/pull from inside the vault container:
-        # confirmed live ("context deadline exceeded" pulling
-        # registry.home.arap) that vault sits in the same mgmt zone as
-        # defectdojo, with the exact same network restriction already
-        # documented in export-trusted-image.sh's own header comment --
-        # cicd-trusted's ACL only lets the ingress zone reach 443, so
-        # mgmt-zone containers have no direct path to Harbor at all. This
-        # code path had simply never executed for real before now (every
-        # prior Vault deploy this session skipped it, waiting on Harbor
-        # or DefectDojo to exist first). Using the same incus-file-based
-        # export mechanism already built for DefectDojo instead.
-        (cd ../registry && ./export-trusted-image.sh "vault:${VAULT_VERSION}" "$VAULT_CONTAINER")
+        log "repointing vault's own compose file to pull from GHCR"
+        incus exec "$VAULT_CONTAINER" -- sed -i \
+            "s|image: hashicorp/vault:${VAULT_VERSION}|image: ${GHCR_VAULT_REF}|" \
+            /opt/vault/docker-compose.yml
+        # A plain docker pull, not the old incus-file/skopeo relay --
+        # confirmed live this container has ordinary internet egress to
+        # ghcr.io (only Harbor's own *ingress* into cicd-trusted was ever
+        # restricted, not egress out of mgmt), so there's no zone-imposed
+        # reason to avoid pulling directly anymore.
+        incus exec "$VAULT_CONTAINER" -- docker pull -q "$GHCR_VAULT_REF" >/dev/null
         incus exec "$VAULT_CONTAINER" -- bash -c 'cd /opt/vault && docker compose up -d'
 
-        log "waiting for vault to come back up on the trusted image"
+        log "waiting for vault to come back up on the GHCR image"
         for _ in $(seq 1 30); do
             incus exec "$VAULT_CONTAINER" -- curl -sk -o /dev/null "https://127.0.0.1:8200/v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200" && break
             sleep 2
         done
         ensure_unsealed
-        fi
     fi
 fi
 
