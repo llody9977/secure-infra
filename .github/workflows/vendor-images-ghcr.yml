@@ -25,7 +25,7 @@ jobs:
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build vendor image matrix
         id: matrix
@@ -43,7 +43,7 @@ jobs:
           test -s epss_scores-current.csv.gz
           test -s known_exploited_vulnerabilities.json
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: epss-kev-data-${{ github.run_id }}
           path: |
@@ -83,15 +83,15 @@ jobs:
     continue-on-error: true
     runs-on: [self-hosted, cicd-trusted]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: trivy-report-*
           path: trivy-reports
         continue-on-error: true
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: epss-kev-data-${{ github.run_id }}
         continue-on-error: true
