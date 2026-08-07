@@ -53,19 +53,42 @@ follows the same rule from the start instead of needing a later fix:
   places it in, serving the domain from `config/common.env` — config
   generated fresh from `config/*` on every run, not committed as a static
   per-domain file.
-- A single Harbor registry (`registry`, with Trivy scanning) in
-  `cicd-trusted`, split into two projects rather than two separate Harbor
-  instances: `quarantine` (mutable — where freshly-built images land
-  first) and `trusted` (immutable-tag rule). Presence in `trusted` means approved — nothing
-  is ever pushed there directly, only copied in by the promotion pipeline
-  after scanning/enrichment/risk-evaluation clears it. Three Harbor robot
-  accounts, each scoped to exactly one capability (push-quarantine,
-  promote, pull-trusted), with secrets pushed straight into Vault — see
-  "Note on the quarantine->trusted promotion pipeline" below for the full
-  design. The `cicd-quarantine` *network zone* is a separate, still-unused
-  reservation for a future external-vendor ingestion runner — not to be
-  confused with the `quarantine` Harbor *project*, which is in active use
-  today inside `cicd-trusted`.
+- **GHCR + GitHub Actions image pipeline** (`.github/workflows/`,
+  `.github/scripts/`) — the current, active mechanism for every
+  third-party image this stack runs (Vault, Postgres, Valkey, Authentik,
+  and DefectDojo's own built images). Pull/build -> `trivy image` scan ->
+  evaluate against the deterministic KEV/EPSS/ransomware policy
+  (`30-evaluate-promotion.py`, unchanged from the legacy pipeline below,
+  just fed raw Trivy JSON instead of DefectDojo-stored findings) -> if
+  PROMOTE: keyless-sign + SBOM-attest (Sigstore, via GitHub Actions'
+  own OIDC token — no signing key stored anywhere) -> push to GHCR -> a
+  GitHub Release per image recording the decision, a digest-pinned pull
+  command, a ready-to-run `cosign verify` command, and a vulnerability
+  summary table. REJECT means the image is never pushed anywhere at
+  all. Runs entirely on GitHub-hosted runners (no LAN dependency) except
+  for one best-effort, non-blocking step that posts scan results to
+  DefectDojo afterward for dashboard/history — see "Note on cryptographic
+  image attestation" and "Note on the quarantine->trusted promotion
+  pipeline" below, both since updated to describe this design; the
+  original Harbor-specific content in those sections is retained,
+  clearly marked, as the legacy design being replaced.
+- **Legacy: a single Harbor registry** (`registry`, with Trivy scanning)
+  in `cicd-trusted` — the self-hosted quarantine/promotion pipeline this
+  repo used before the GHCR pipeline above. Being decommissioned after a
+  burn-in period (left running, untouched, as a rollback path while the
+  GHCR cutover is verified stable) — not a second active image pipeline
+  running alongside the new one. Split into two projects: `quarantine`
+  (mutable) and `trusted` (immutable-tag rule), with three scoped robot
+  accounts (push-quarantine, promote, pull-trusted). The `cicd-quarantine`
+  *network zone* is a separate, still-unused reservation for a future
+  external-vendor ingestion runner — unrelated to the `quarantine` Harbor
+  *project* name.
+- **Authentik** (`idp`) in `mgmt`: the SSO identity provider for this
+  stack. Deployed via docker-compose, OIDC applications provisioned via
+  its own REST API (`idp/20-provision-oidc.sh`) for DefectDojo and Vault
+  (and, while Harbor still runs, Harbor itself) — see "Note on Authentik
+  (IdP) and SSO" below for the full design, including two real bugs found
+  and fixed while wiring it up.
 - An `ingress` container: the only thing in this architecture with a foot on
   the physical LAN, running two small single-purpose services. nginx does
   plain TCP passthrough on a single port 443 (no TLS termination — clients
