@@ -1,29 +1,82 @@
 #!/usr/bin/env python3
-"""Renders a markdown vulnerability summary + top-findings table from a
-raw Trivy JSON report, for embedding directly in a GitHub Release body
-(see create-release.sh). Some of these images have hundreds of findings
-(confirmed live: defectdojo-django has 855) -- a full dump would make
-the release page unreadable, so this always shows a per-severity count
-table (fits regardless of scale) plus a capped table of the
-Critical/High findings specifically, since those are what's actually
-actionable. The full list always ships as the attached trivy-report.json
-asset; this is a human-scannable digest, not a replacement for it.
+"""Renders a markdown vulnerability report from a raw Trivy JSON report,
+for embedding directly in a GitHub Release body (see create-release.sh).
+
+Three parts:
+  1. A per-severity count table -- always fits, regardless of scale.
+  2. A "Known Exploited / High EPSS" highlights table -- CISA KEV-listed
+     findings and anything above this repo's own EPSS thresholds
+     (config/scanning.env), i.e. exactly the signal
+     30-evaluate-promotion.py's own policy actually gates on. Usually
+     short enough to show without collapsing.
+  3. The full finding list (every severity, every finding) inside a
+     collapsible <details> block -- some of these images have hundreds
+     of findings (confirmed live: defectdojo-django has 855), so this
+     stays out of the way by default but is still one click away,
+     rather than only living in the attached trivy-report.json asset.
+
+EPSS score and KEV/ransomware status are optional -- if the epss-csv/
+kev-json arguments aren't given, those columns just read "-" rather
+than failing. Reuses enrich_findings.py's own load_epss/load_kev
+(stdlib-only, CVE-keyed) instead of re-implementing CSV/JSON parsing
+a second time.
 """
 import json
+import os
 import sys
 
-MAX_ROWS = 25
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
+                                 "scripts", "services", "scanning"))
+from enrich_findings import load_epss, load_kev  # noqa: E402
+
 SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"]
 
 
-def main():
-    path = sys.argv[1] if len(sys.argv) > 1 else "trivy-report.json"
+def load_vulnerabilities(path):
     with open(path) as f:
         data = json.load(f)
-
     vulns = []
     for result in data.get("Results") or []:
         vulns.extend(result.get("Vulnerabilities") or [])
+    return vulns
+
+
+def enrich(vulns, epss, kev):
+    for v in vulns:
+        cve = (v.get("VulnerabilityID") or "").upper()
+        v["_epss_score"] = epss.get(cve, (None, None))[0]
+        kev_entry = kev.get(cve)
+        v["_kev"] = kev_entry is not None
+        v["_ransomware"] = bool(kev_entry and kev_entry.get("ransomware"))
+    return vulns
+
+
+def fmt_epss(score):
+    return f"{score:.3f}" if score is not None else "-"
+
+
+def row(v):
+    cve = v.get("VulnerabilityID", "")
+    sev = v.get("Severity", "")
+    pkg = v.get("PkgName", "")
+    installed = v.get("InstalledVersion", "")
+    fixed = v.get("FixedVersion") or "-"
+    epss = fmt_epss(v.get("_epss_score"))
+    kev = "Yes (ransomware)" if v.get("_ransomware") else ("Yes" if v.get("_kev") else "-")
+    return f"| {cve} | {sev} | {pkg} | {installed} | {fixed} | {epss} | {kev} |"
+
+
+def main():
+    trivy_path = sys.argv[1] if len(sys.argv) > 1 else "trivy-report.json"
+    epss_csv = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None
+    kev_json = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None
+    epss_low = float(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else 0.10
+
+    epss = load_epss(epss_csv) if epss_csv and os.path.isfile(epss_csv) else {}
+    kev = load_kev(kev_json) if kev_json and os.path.isfile(kev_json) else {}
+
+    vulns = load_vulnerabilities(trivy_path)
+    enrich(vulns, epss, kev)
 
     by_severity = {}
     for v in vulns:
@@ -43,30 +96,38 @@ def main():
     print()
     print(f"**Total: {len(vulns)}**")
 
-    critical_high = [v for v in vulns if (v.get("Severity") or "").upper() in ("CRITICAL", "HIGH")]
-    critical_high.sort(key=lambda v: (
+    highlights = [v for v in vulns if v.get("_kev") or (v.get("_epss_score") or 0) >= epss_low]
+    highlights.sort(key=lambda v: (
+        0 if v.get("_ransomware") else 1 if v.get("_kev") else 2,
+        -(v.get("_epss_score") or 0),
+    ))
+
+    print()
+    print(f"### Known Exploited (KEV) / High EPSS (>= {epss_low}) Findings")
+    print()
+    if not highlights:
+        print("None -- no active KEV listing and no finding at or above this repo's EPSS threshold.")
+    else:
+        print("| CVE | Severity | Package | Installed | Fixed | EPSS | KEV |")
+        print("|---|---|---|---|---|---|---|")
+        for v in highlights:
+            print(row(v))
+
+    all_sorted = sorted(vulns, key=lambda v: (
         SEVERITY_ORDER.index((v.get("Severity") or "UNKNOWN").upper()),
+        -(v.get("_epss_score") or 0),
         v.get("VulnerabilityID", ""),
     ))
 
-    if not critical_high:
-        return
     print()
-    print("### Critical & High Findings")
+    print(f"<details><summary>Full vulnerability list ({len(all_sorted)} findings)</summary>")
     print()
-    print("| CVE | Severity | Package | Installed | Fixed |")
-    print("|---|---|---|---|---|")
-    for v in critical_high[:MAX_ROWS]:
-        cve = v.get("VulnerabilityID", "")
-        sev = v.get("Severity", "")
-        pkg = v.get("PkgName", "")
-        installed = v.get("InstalledVersion", "")
-        fixed = v.get("FixedVersion") or "-"
-        print(f"| {cve} | {sev} | {pkg} | {installed} | {fixed} |")
-    remaining = len(critical_high) - MAX_ROWS
-    if remaining > 0:
-        print()
-        print(f"...and {remaining} more Critical/High finding(s). Full list: see the attached `trivy-report.json`.")
+    print("| CVE | Severity | Package | Installed | Fixed | EPSS | KEV |")
+    print("|---|---|---|---|---|---|---|")
+    for v in all_sorted:
+        print(row(v))
+    print()
+    print("</details>")
 
 
 if __name__ == "__main__":

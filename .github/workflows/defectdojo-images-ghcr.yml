@@ -82,7 +82,11 @@ jobs:
         run: docker compose build
 
       - name: Fetch EPSS + KEV data
-        if: steps.check.outputs.need_build == 'true'
+        # Unconditional, not gated on need_build -- both the main
+        # build-loop release step and the release-catchup step below
+        # embed EPSS/KEV data in the release's own vulnerability table
+        # (see .github/scripts/format-vuln-table.py), not just the
+        # need_build path's evaluate step.
         run: |
           set -euo pipefail
           curl -sL --max-time 60 https://epss.cyentia.com/epss_scores-current.csv.gz -o epss_scores-current.csv.gz
@@ -143,7 +147,8 @@ jobs:
             .github/scripts/create-release.sh \
               "$IMAGE_NAME" "$VERSION" \
               "Built from source: \`https://github.com/DefectDojo/django-DefectDojo.git@${VERSION}\` (commit-verified, see scripts/services/defectdojo/10-install.sh)" \
-              "$DIGEST" "trivy-report-${IMAGE_NAME}.json" "sbom-${IMAGE_NAME}.spdx.json"
+              "$DIGEST" "trivy-report-${IMAGE_NAME}.json" "sbom-${IMAGE_NAME}.spdx.json" \
+              epss_scores-current.csv.gz known_exploited_vulnerabilities.json
 
             PACKAGE_PATH="${REPO_NAME}%2F${IMAGE_NAME}"
             if ! gh api --method PATCH "/user/packages/container/${PACKAGE_PATH}/visibility" -f visibility=public; then
@@ -194,7 +199,8 @@ jobs:
             .github/scripts/create-release.sh \
               "$name" "$VERSION" \
               "Built from source: \`https://github.com/DefectDojo/django-DefectDojo.git@${VERSION}\` (commit-verified, see scripts/services/defectdojo/10-install.sh)" \
-              "$DIGEST" "trivy-report-${name}.json" "sbom-${name}.spdx.json"
+              "$DIGEST" "trivy-report-${name}.json" "sbom-${name}.spdx.json" \
+              epss_scores-current.csv.gz known_exploited_vulnerabilities.json
           done
 
   record-to-defectdojo:
