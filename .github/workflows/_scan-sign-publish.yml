@@ -97,7 +97,11 @@ jobs:
           fi
 
       - name: Download shared EPSS/KEV data
-        if: steps.check.outputs.state == 'not_published'
+        # Unconditional, not gated on state -- both the fresh-promotion
+        # release step and the release-catchup step embed EPSS/KEV data
+        # in the release's own vulnerability table (see
+        # .github/scripts/format-vuln-table.py), not just the
+        # not_published path's evaluate step.
         uses: actions/download-artifact@v8
         with:
           name: ${{ inputs.epss-kev-artifact }}
@@ -189,7 +193,8 @@ jobs:
           .github/scripts/create-release.sh \
             "${{ inputs.image-name }}" "${{ inputs.tag }}" \
             "Upstream: \`${{ inputs.upstream-ref }}\`" \
-            "${{ steps.publish.outputs.digest }}" trivy-report.json sbom.spdx.json
+            "${{ steps.publish.outputs.digest }}" trivy-report.json sbom.spdx.json \
+            epss_scores-current.csv.gz known_exploited_vulnerabilities.json
 
       - name: Set package visibility to public
         if: steps.check.outputs.state == 'not_published' && steps.evaluate.outputs.decision == 'PROMOTE'
@@ -225,7 +230,8 @@ jobs:
           .github/scripts/create-release.sh \
             "${{ inputs.image-name }}" "${{ inputs.tag }}" \
             "Upstream at time of original publish: \`${{ inputs.upstream-ref }}\`. Note: upstream's own tag has since changed content (confirmed via digest mismatch) -- this release documents what is actually published to GHCR, not today's upstream." \
-            "${{ steps.check.outputs.existing_digest }}" trivy-report.json sbom.spdx.json
+            "${{ steps.check.outputs.existing_digest }}" trivy-report.json sbom.spdx.json \
+            epss_scores-current.csv.gz known_exploited_vulnerabilities.json
 
       - name: Finalize outputs
         id: finalize

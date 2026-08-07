@@ -14,19 +14,24 @@
 # version is a no-op, not an error.
 set -euo pipefail
 
-IMAGE_NAME="${1:?usage: create-release.sh <image-name> <tag> <source-ref> <digest> <trivy-report> <sbom>}"
-TAG="${2:?usage: create-release.sh <image-name> <tag> <source-ref> <digest> <trivy-report> <sbom>}"
-SOURCE_REF="${3:?usage: create-release.sh <image-name> <tag> <source-ref> <digest> <trivy-report> <sbom>}"
-DIGEST="${4:?usage: create-release.sh <image-name> <tag> <source-ref> <digest> <trivy-report> <sbom>}"
-TRIVY_REPORT="${5:?usage: create-release.sh <image-name> <tag> <source-ref> <digest> <trivy-report> <sbom>}"
-SBOM="${6:?usage: create-release.sh <image-name> <tag> <source-ref> <digest> <trivy-report> <sbom>}"
+IMAGE_NAME="${1:?usage: create-release.sh <image-name> <tag> <source-ref> <digest> <trivy-report> <sbom> [epss-csv] [kev-json]}"
+TAG="${2:?usage: create-release.sh <image-name> <tag> <source-ref> <digest> <trivy-report> <sbom> [epss-csv] [kev-json]}"
+SOURCE_REF="${3:?usage: create-release.sh <image-name> <tag> <source-ref> <digest> <trivy-report> <sbom> [epss-csv] [kev-json]}"
+DIGEST="${4:?usage: create-release.sh <image-name> <tag> <source-ref> <digest> <trivy-report> <sbom> [epss-csv] [kev-json]}"
+TRIVY_REPORT="${5:?usage: create-release.sh <image-name> <tag> <source-ref> <digest> <trivy-report> <sbom> [epss-csv] [kev-json]}"
+SBOM="${6:?usage: create-release.sh <image-name> <tag> <source-ref> <digest> <trivy-report> <sbom> [epss-csv] [kev-json]}"
+EPSS_CSV="${7:-}"
+KEV_JSON="${8:-}"
 
 # Resolve to absolute paths before cd-ing to the repo root below.
 [ -f "$TRIVY_REPORT" ] && TRIVY_REPORT="$(cd "$(dirname "$TRIVY_REPORT")" && pwd)/$(basename "$TRIVY_REPORT")"
 [ -f "$SBOM" ] && SBOM="$(cd "$(dirname "$SBOM")" && pwd)/$(basename "$SBOM")"
+[ -n "$EPSS_CSV" ] && [ -f "$EPSS_CSV" ] && EPSS_CSV="$(cd "$(dirname "$EPSS_CSV")" && pwd)/$(basename "$EPSS_CSV")"
+[ -n "$KEV_JSON" ] && [ -f "$KEV_JSON" ] && KEV_JSON="$(cd "$(dirname "$KEV_JSON")" && pwd)/$(basename "$KEV_JSON")"
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 source config/cosign.env
+source config/scanning.env
 
 RELEASE_TAG="${IMAGE_NAME}-${TAG}"
 GHCR_REF="ghcr.io/${GITHUB_REPOSITORY}/${IMAGE_NAME}"
@@ -39,7 +44,8 @@ fi
 
 VULN_TABLE_FILE="$(mktemp)"
 if [ -f "$TRIVY_REPORT" ]; then
-    python3 "$(dirname "${BASH_SOURCE[0]}")/format-vuln-table.py" "$TRIVY_REPORT" > "$VULN_TABLE_FILE"
+    python3 "$(dirname "${BASH_SOURCE[0]}")/format-vuln-table.py" \
+        "$TRIVY_REPORT" "$EPSS_CSV" "$KEV_JSON" "$PROMOTION_EPSS_LOW" > "$VULN_TABLE_FILE"
 else
     echo "_No trivy report available._" > "$VULN_TABLE_FILE"
 fi
