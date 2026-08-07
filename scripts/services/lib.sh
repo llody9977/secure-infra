@@ -156,8 +156,17 @@ trust_internal_ca() {
         if [ -f "$target_path" ] && [ "$(cat "$target_path")" = "$cert_pem" ]; then
             return 0
         fi
-        echo "$cert_pem" > "$target_path"
-        update-ca-certificates >/dev/null
+        # Root-owned system path -- the deploying user's own account has
+        # unrestricted passwordless sudo (confirmed live elsewhere in this
+        # repo), so escalate for just this one write/refresh rather than
+        # requiring the whole script to run under sudo. Confirmed live
+        # this genuinely matters, not just a defensive guess: a from-
+        # scratch Vault rebuild issues a brand-new root CA, so this write
+        # actually changes content (not a no-op skip) on every clean
+        # redeploy, unlike a normal idempotent re-run against an
+        # unchanged CA.
+        echo "$cert_pem" | sudo tee "$target_path" >/dev/null
+        sudo update-ca-certificates >/dev/null
     fi
 }
 
