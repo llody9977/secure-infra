@@ -23,17 +23,6 @@ for line in match.group(1).splitlines():
     if not line or line.startswith("#"):
         continue
     service, image_name, upstream_ref = line.split(":", 2)
-    if service == "harbor":
-        # Harbor's own component images are still listed here because
-        # Harbor is still the live, running registry -- its own
-        # upgrade-path retrofit (scripts/services/registry/10-install.sh)
-        # still reads this file on every re-run. But Harbor is being
-        # decommissioned outright, not migrated to run *from* GHCR, so
-        # there is no consumer that will ever pull these from GHCR.
-        # Skip them here rather than pruning the shared config file
-        # (that happens later, once Harbor is actually gone -- see
-        # docs/DEPLOYMENT.md's Harbor-decommission plan).
-        continue
     tag = upstream_ref.rsplit(":", 1)[-1]
     entries.append({
         "service": service,

@@ -449,5 +449,4 @@ fi
 log "done. n8n API: ${N8N_URL}  (expose via ingress for the UI — see ingress/10-install.sh)"
 log "n8n's TLS cert is now PKI-issued (${VAULT_PKI_LEAF_TTL} TTL), auto-renewed by n8n-cert-renew.timer"
 log "owner account already provisioned (credentials in Vault at secret/data/n8n/admin-creds, and /root/n8n-admin-credentials.env inside '$N8N_CONTAINER', 600, root-only) — log in and build:"
-log "  1) Schedule Trigger -> SSH node (host=$(host_lan_ip 2>/dev/null || echo '<nuc-lan-ip>'), user=${DEPLOY_USER}, key=/var/lib/n8n/.ssh/id_ed25519) -> command: run-all"
-log "  2) Webhook Trigger (path: quarantine-scan, from Harbor's per-project webhook) -> SSH \"scan-quarantine <ref>\" -> SSH \"evaluate-promotion <ref>\" -> IF promote: SSH \"promote <ref>\", ELSE: SSH \"reject <ref>\" — see docs/DEPLOYMENT.md's Note on the quarantine->trusted promotion pipeline"
+log "  Schedule Trigger -> SSH node (host=$(host_lan_ip 2>/dev/null || echo '<nuc-lan-ip>'), user=${DEPLOY_USER}, key=/var/lib/n8n/.ssh/id_ed25519) -> command: run-all"

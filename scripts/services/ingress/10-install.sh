@@ -33,10 +33,8 @@ source ../../../config/dns/lan-exposed.env
 
 INGRESS_CONTAINER="ingress"
 INGRESS_ZONE="$(host_entry_for "$INGRESS_CONTAINER" | cut -d: -f1)"
-INGRESS_CIDR="$(zone_cidr_for "$INGRESS_ZONE")"
 INGRESS_ADDRESS="$(resolve_host_ip "$INGRESS_CONTAINER")"
 DNS_ADDRESS="$(resolve_host_ip dns01)"
-REGISTRY_ADDRESS="$(resolve_host_ip registry)"
 DEFECTDOJO_ADDRESS="$(resolve_host_ip defectdojo)"
 VAULT_ADDRESS="$(resolve_host_ip vault)"
 N8N_ADDRESS="$(resolve_host_ip n8n)"
@@ -85,7 +83,7 @@ incus exec "$INGRESS_CONTAINER" -- bash -c '
     printf "nameserver %s\nnameserver 1.1.1.1\n" "'"${DNS_ADDRESS}"'" > /etc/resolv.conf
 '
 
-log "configuring nginx stream proxy: single LAN:443, routed by SNI -> registry (${REGISTRY_ADDRESS}:443) / aspm/defectdojo (${DEFECTDOJO_ADDRESS}:8443) / vault (${VAULT_ADDRESS}:8202) / n8n (${N8N_ADDRESS}:5678) / idp (${IDP_ADDRESS}:9443) / llm (${LLM_ADDRESS}:11435)"
+log "configuring nginx stream proxy: single LAN:443, routed by SNI -> aspm/defectdojo (${DEFECTDOJO_ADDRESS}:8443) / vault (${VAULT_ADDRESS}:8202) / n8n (${N8N_ADDRESS}:5678) / idp (${IDP_ADDRESS}:9443) / llm (${LLM_ADDRESS}:11435)"
 incus exec "$INGRESS_CONTAINER" -- bash -c "cat > /etc/nginx/nginx.conf" <<EOF
 user www-data;
 worker_processes auto;
@@ -106,17 +104,12 @@ events {
 # container's own DNS resolution at all.
 stream {
     map \$ssl_preread_server_name \$backend {
-        registry.${DOMAIN}    registry;
         aspm.${DOMAIN}        defectdojo;
         vault.${DOMAIN}       vault;
         n8n.${DOMAIN}         n8n;
         idp.${DOMAIN}         idp;
         llm.${DOMAIN}         llm;
-        default               registry;
-    }
-
-    upstream registry {
-        server ${REGISTRY_ADDRESS}:443;
+        default               vault;
     }
 
     upstream defectdojo {
@@ -216,17 +209,12 @@ add_lan_proxy lan-https "tcp:${HOST_LAN_IP}:443" tcp:127.0.0.1:443
 add_lan_proxy lan-dns-tcp "tcp:${HOST_LAN_IP}:53" tcp:127.0.0.1:53
 add_lan_proxy lan-dns-udp "udp:${HOST_LAN_IP}:53" udp:127.0.0.1:53
 
-# Narrow, explicit exception: ingress -> cicd-trusted on 443 only. This is
-# the one seam in the whole zone model that lets LAN traffic reach an
-# internal zone, and it's scoped to exactly the one port/target needed.
-# (No equivalent rule needed for DNS or DefectDojo: mgmt-acl already allows
-# every zone in config/networks/zones.env — including ingress — to reach
-# dns01 on 53 and defectdojo on 8443.)
-log "adding ACL exception: ingress zone -> cicd-trusted:443"
-if ! incus network acl show cicd-trusted-acl | grep -q "ingress zone -> registry"; then
-    incus network acl rule add cicd-trusted-acl ingress \
-        action=allow protocol=tcp destination_port=443 source="$INGRESS_CIDR" \
-        description="ingress zone -> registry"
-fi
+# The "ingress zone -> cicd-trusted:443" ACL exception that used to live
+# here existed only for reaching Harbor (the registry container, in
+# cicd-trusted) -- removed along with Harbor's decommission. No other
+# service this ingress fronts lives in cicd-trusted, so no replacement
+# rule is needed. (No equivalent rule needed for DNS or DefectDojo:
+# mgmt-acl already allows every zone in config/networks/zones.env —
+# including ingress — to reach dns01 on 53 and defectdojo on 8443.)
 
-log "done. https://registry.${DOMAIN}, https://aspm.${DOMAIN}, https://vault.${DOMAIN}, https://n8n.${DOMAIN}, https://idp.${DOMAIN}, https://llm.${DOMAIN} (all on 443, routed by SNI), and DNS for ${DOMAIN} all reachable from the LAN via this host's IP."
+log "done. https://aspm.${DOMAIN}, https://vault.${DOMAIN}, https://n8n.${DOMAIN}, https://idp.${DOMAIN}, https://llm.${DOMAIN} (all on 443, routed by SNI), and DNS for ${DOMAIN} all reachable from the LAN via this host's IP."

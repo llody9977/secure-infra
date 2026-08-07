@@ -30,11 +30,9 @@ and published to GHCR entirely via GitHub Actions
 (`.github/workflows/`, `.github/scripts/`) — see the GitHub Releases page
 for a per-image record of what was scanned, signed, and why it was
 promoted. This replaced an earlier self-hosted Harbor-based quarantine/
-promotion pipeline, which is being decommissioned (see
-`docs/DEPLOYMENT.md`'s Harbor-decommission notes) after a burn-in period;
-`scripts/services/registry/` and the `harbor:*` entries still in
-`config/vendor_images.env` are that legacy pipeline, kept only until the
-burn-in period ends, not a second active mechanism.
+promotion pipeline, decommissioned after a burn-in period once the GHCR
+cutover was verified stable (see `docs/DEPLOYMENT.md`'s
+Harbor-decommission notes).
 
 This repo is written to be **portable**: domain, subnets, and the per-host
 service catalog are all config, not hardcoded in scripts. Point it at a
@@ -83,24 +81,20 @@ scripts/
     dns/
       10-install.sh         # generate BIND9 config from config/*, stand up the DNS container
     registry/
-      # Legacy: the self-hosted Harbor-based quarantine/promotion pipeline
-      # this repo used before the GHCR + GitHub Actions pipeline above.
-      # Being decommissioned after a burn-in period (see docs/DEPLOYMENT.md)
-      # -- not a second active image pipeline running alongside the new one.
-      10-install.sh                 # stand up Harbor (with Trivy) in cicd-trusted: quarantine + trusted projects, RBAC robots
-      26-scan-quarantine-image.sh   # trivy-scan a quarantine artifact by reference, enrich, import into DefectDojo
-      30-evaluate-promotion.py      # decide promote/reject: deterministic KEV/EPSS/ransomware policy (shared with the GHCR pipeline via --trivy-json mode)
-      30-evaluate-promotion.sh      # wraps the above with DefectDojo config resolution
-      promote-image.sh              # copy quarantine/<repo:tag> -> trusted, using the 'promote' robot's Vault creds
-      reject-image.sh               # delete a rejected artifact from quarantine
-      n8n-dispatch.sh                # n8n's forced-command target: allow-lists run-all/scan/evaluate/promote/reject
+      # What's left after Harbor's decommission -- shared pieces the GHCR
+      # pipeline still uses, and the two forced-command dispatchers. Not
+      # renamed to avoid touching the live SSH forced-command paths that
+      # hardcode this directory.
+      30-evaluate-promotion.py      # decide promote/reject: deterministic KEV/EPSS/ransomware policy (--trivy-json mode for the GHCR pipeline, DefectDojo-fetch mode for the async dashboard step)
+      n8n-dispatch.sh                # n8n's forced-command target: allow-lists run-all (host/image scanning, unrelated to Harbor)
+      runner-dispatch.sh             # GitHub Actions runner's forced-command target: allow-lists deploy-service for vault/defectdojo/idp
     ingress/
       10-install.sh         # the one LAN-facing container: TCP passthrough (443) + local DNS override (53)
     runner/
       10-install.sh         # ephemeral GitHub Actions runner: register -> run one job -> deregister -> repeat
     idp/
       10-install.sh          # stand up Authentik (docker-compose) in mgmt: the SSO identity provider
-      20-provision-oidc.sh   # provision OIDC applications for defectdojo/vault (and, while still running, harbor)
+      20-provision-oidc.sh   # provision OIDC applications for defectdojo/vault
     defectdojo/
       10-install.sh         # stand up DefectDojo (docker-compose) in mgmt, the scan-results SSOT
     vault/
@@ -112,7 +106,7 @@ scripts/
     scanning/
       10-install-trivy.sh          # install Trivy inside every scanned container
       20-scan-and-import.sh        # trivy fs scan each container, import results into DefectDojo
-      25-scan-images.sh            # trivy image scan of registry/defectdojo's actual Docker images
+      25-scan-images.sh            # trivy image scan of runner/defectdojo's actual Docker images
       30-enrich-findings.sh        # layer in EPSS/KEV/ransomware/reachability + asset criticality
       detect-reachable-packages.sh # pushed into each container by 30-*; best-effort reachability signal
       enrich_findings.py           # stdlib-only EPSS/KEV matching + DefectDojo API enrichment
@@ -132,21 +126,20 @@ crosses a zone boundary unless an explicit allow rule exists. Today's zones:
 
 | Zone | Purpose |
 |---|---|
-| `mgmt` | Shared core services — DNS, Authentik (SSO identity provider), DefectDojo (scan/vulnerability oversight), Vault (secrets/PKI), a local LLM (filesystem-scan triage), n8n (scheduled scan orchestration + the legacy Harbor pipeline's webhook target) |
+| `mgmt` | Shared core services — DNS, Authentik (SSO identity provider), DefectDojo (scan/vulnerability oversight), Vault (secrets/PKI), a local LLM (filesystem-scan triage), n8n (scheduled scan orchestration) |
 | `cicd-quarantine` | Reserved, still unused (a future external-vendor ingestion runner) |
-| `cicd-trusted` | The ephemeral GitHub Actions self-hosted runner, and (legacy, being decommissioned) the Harbor registry |
+| `cicd-trusted` | The ephemeral GitHub Actions self-hosted runner |
 | `app-internal` | Internal-only application tier (web/app/db) |
 | `app-external` | Public-facing application tier (web/app/db) |
 | `ingress` | The only zone with a foot on the physical LAN — one container, TCP-passthrough only, no other zone is ever directly reachable from outside the host |
 
 Cross-zone rules that exist so far: every zone can reach `mgmt` on port 53
 (DNS), port 8443 (DefectDojo's scan-import API), port 8200 (Vault's API),
-port 11434 (the local LLM's API), and port 5678 (n8n's API/editor), and
-`ingress` can reach `cicd-trusted` on port 443 (fronting the legacy Harbor
-registry — this rule goes away entirely once Harbor is decommissioned,
-since the GHCR pipeline needs no inbound LAN exception at all). Everything
-else stays deny-by-default until a real service needs a specific, narrow
-exception.
+port 11434 (the local LLM's API), and port 5678 (n8n's API/editor).
+Everything else stays deny-by-default until a real service needs a
+specific, narrow exception. (`ingress` -> `cicd-trusted`:443 existed only
+to front Harbor's registry UI — removed along with Harbor's decommission,
+since the GHCR pipeline needs no inbound LAN exception at all.)
 
 ## Quick start
 

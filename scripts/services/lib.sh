@@ -108,12 +108,12 @@ host_lan_ip() {
 # guaranteed to already have a real PKI-issued cert by the time it's
 # called, regardless of bootstrap-vs-idempotent-rerun state — Vault is
 # deployed and PKI-swapped once, before anything else runs). NOT used to
-# drop -k on Harbor/idp's own self-referential API calls: those run
-# during that exact service's OWN bootstrap, when its cert may still be
-# the self-signed placeholder, and unlike Vault there's no guarantee
-# which state a given re-run finds it in — self-referential same-
-# container traffic also has no real MITM exposure to defend against,
-# so the complexity isn't worth it there.
+# drop -k on idp's own self-referential API calls: those run during that
+# exact service's OWN bootstrap, when its cert may still be the
+# self-signed placeholder, and unlike Vault there's no guarantee which
+# state a given re-run finds it in — self-referential same-container
+# traffic also has no real MITM exposure to defend against, so the
+# complexity isn't worth it there.
 trust_internal_ca() {
     local container="$1" cert_pem="$2"
     local target_path="/usr/local/share/ca-certificates/home-arap-internal-ca.crt"
@@ -161,15 +161,14 @@ trust_internal_ca() {
     fi
 }
 
-# Installs cosign + syft inside a container -- image signing/SBOM tooling
-# for the quarantine->trusted promotion pipeline (registry/promote-image.sh,
-# registry/export-trusted-image.sh, registry/10-install.sh's own Harbor
-# repoint). Pinned to a specific release + its own published checksum
-# (same discipline as Harbor's own HARBOR_SHA256 in registry/10-install.sh),
-# verified before installing -- not a curl-to-bash installer, and not
-# trusting whatever a freshly-fetched checksums.txt says at install time
-# either, since that file travels over the exact same channel as the
-# binary itself and proves nothing on its own.
+# Installs cosign + syft inside a container -- keyless-verify tooling used
+# by vault/idp/defectdojo's own install scripts to verify a GHCR image's
+# signature before swapping over to it. Pinned to a specific release +
+# its own published checksum, verified before installing -- not a
+# curl-to-bash installer, and not trusting whatever a freshly-fetched
+# checksums.txt says at install time either, since that file travels over
+# the exact same channel as the binary itself and proves nothing on its
+# own.
 install_cosign_syft() {
     local container="$1"
     local cosign_version="v3.1.2" cosign_sha256="f7622ed3cf22e55e1ae6377c080979ff77a22da9981c11df222a2e444991e7cf"

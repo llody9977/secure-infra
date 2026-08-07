@@ -23,7 +23,6 @@ source ../../../config/runner.env
 RUNNER_CONTAINER="runner"
 RUNNER_ZONE="$(host_entry_for "$RUNNER_CONTAINER" | cut -d: -f1)"
 RUNNER_ADDRESS="$(resolve_host_ip "$RUNNER_CONTAINER")"
-REGISTRY_FQDN="registry.${DOMAIN}"
 VAULT_ADDRESS="$(resolve_host_ip vault)"
 VAULT_URL="https://${VAULT_ADDRESS}:8200"
 VAULT_KV_PATH="secret/data/runner/github-app-key"
@@ -60,17 +59,6 @@ incus exec "$RUNNER_CONTAINER" -- bash -c '
     dpkg -s docker.io >/dev/null 2>&1 && dpkg -s jq >/dev/null 2>&1 && dpkg -s git >/dev/null 2>&1
 '
 
-if ! container_exists "registry"; then
-    log "registry not yet deployed — skipping registry cert trust for now (re-run this script after registry/10-install.sh)"
-else
-    log "trusting the registry's cert so job steps can docker push/pull over TLS"
-    TMP_CERT="$(mktemp)"
-    incus file pull "registry/etc/harbor/ssl/${REGISTRY_FQDN}.crt" "$TMP_CERT"
-    incus file push "$TMP_CERT" "$RUNNER_CONTAINER/usr/local/share/ca-certificates/registry-$(echo "$DOMAIN" | tr '.' '-').crt"
-    rm -f "$TMP_CERT"
-    incus exec "$RUNNER_CONTAINER" -- bash -c 'update-ca-certificates && systemctl restart docker'
-fi
-
 log "creating dedicated gha user (in the docker group, not root)"
 incus exec "$RUNNER_CONTAINER" -- bash -c '
     id -u gha >/dev/null 2>&1 || useradd -m -s /bin/bash gha
@@ -101,19 +89,7 @@ POLICY_JSON="$(python3 -c 'import json; print(json.dumps({"policy": "path \"'"$V
 curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/runner-github-app-key-read" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "$POLICY_JSON" >/dev/null
 
-# Second, separate policy (not folded into the one above) so a CI job's
-# read access to the push-quarantine robot credential is its own
-# revokable grant, distinct from the GitHub App key's — same
-# one-policy-per-purpose reasoning as every other Vault policy in this
-# repo. Needed so a workflow running on this runner can push a built
-# image to Harbor's quarantine project without a static credential ever
-# living in GitHub itself.
-REGISTRY_PUSH_KV_PATH="secret/data/registry/robot-push-quarantine"
-REGISTRY_POLICY_JSON="$(python3 -c 'import json; print(json.dumps({"policy": "path \"'"$REGISTRY_PUSH_KV_PATH"'\" {\n  capabilities = [\"read\"]\n}"}))')"
-curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/runner-registry-push-quarantine-read" \
-    -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" -d "$REGISTRY_POLICY_JSON" >/dev/null
-
-# Third, separate policy so the async, best-effort "post scan results to
+# Second, separate policy so the async, best-effort "post scan results to
 # DefectDojo" GHCR-pipeline step (.github/scripts/record-to-defectdojo.sh,
 # run as an ordinary job step on this runner, not through
 # runner-dispatch.sh's SSH boundary -- it never needs root/incus access,
@@ -128,7 +104,7 @@ curl -sk -X PUT "${VAULT_URL}/v1/sys/policies/acl/runner-defectdojo-admin-read" 
 
 curl -sk -X POST "${VAULT_URL}/v1/auth/approle/role/runner" \
     -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \
-    -d '{"token_policies": "runner-github-app-key-read,runner-registry-push-quarantine-read,runner-defectdojo-admin-read", "token_no_default_policy": true, "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
+    -d '{"token_policies": "runner-github-app-key-read,runner-defectdojo-admin-read", "token_no_default_policy": true, "token_ttl": "1h", "token_max_ttl": "4h", "secret_id_num_uses": 0, "secret_id_ttl": 0}' \
     >/dev/null
 
 ROLE_ID="$(curl -sk "${VAULT_URL}/v1/auth/approle/role/runner/role-id" -H "X-Vault-Token: ${VAULT_ROOT_TOKEN}" \

@@ -10,11 +10,9 @@
 # grammar below.
 #
 # Lets a GitHub Actions workflow (running on the self-hosted runner,
-# already inside cicd-trusted — same zone as the registry container, no
-# incus exec needed for that part) trigger the vendor-images pull->scan-
-# >evaluate->promote pipeline this repo already built for its own
-# infrastructure images, instead of that only ever running when an
-# operator manually re-runs a service's 10-install.sh.
+# already inside cicd-trusted) trigger a full redeploy/upgrade of one of
+# this repo's own infrastructure services, instead of that only ever
+# happening when an operator manually re-runs a service's 10-install.sh.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
@@ -33,18 +31,10 @@ GIT_SSH_COMMAND="ssh -i ${HOME}/.ssh/secure-infra-deploy-key -o IdentitiesOnly=y
 
 CMD="${SSH_ORIGINAL_COMMAND:-}"
 
-# Only services actually listed in config/vendor_images.env are allowed —
-# never arbitrary input reaching import-and-promote-vendor-images.sh's
-# own shell.
-ALLOWED_SERVICES="harbor defectdojo"
-
-# deploy-service is a genuinely different, larger grant than
-# import-vendor above: that one only ever runs the already-vetted
-# quarantine->scan->promote pipeline against one named image.
 # deploy-service re-runs a whole service's own 10-install.sh under sudo —
 # real root-level changes (container creation, network ACLs, Vault
 # policies), not just an image pull. Deliberately scoped to exactly these
-# 4 named services and nothing else, and note the standing risk this
+# 3 named services and nothing else, and note the standing risk this
 # accepts: the underlying host account this key authenticates as already
 # has unrestricted passwordless sudo (confirmed live, `sudo -l` shows
 # `NOPASSWD: ALL`), so this forced-command grammar — not a narrower
@@ -53,24 +43,11 @@ ALLOWED_SERVICES="harbor defectdojo"
 # compromise of the key itself, would mean full root.
 declare -A DEPLOYABLE_SERVICES=(
     [vault]="../vault"
-    [harbor]="../registry"
     [defectdojo]="../defectdojo"
     [idp]="../idp"
 )
 
 case "$CMD" in
-    "import-vendor "*)
-        service="${CMD#import-vendor }"
-        allowed=false
-        for s in $ALLOWED_SERVICES; do
-            [ "$s" = "$service" ] && allowed=true && break
-        done
-        if [ "$allowed" != true ]; then
-            echo "runner-dispatch: unknown service: '$service'" >&2
-            exit 1
-        fi
-        exec ./import-and-promote-vendor-images.sh "$service"
-        ;;
     "deploy-service "*)
         service="${CMD#deploy-service }"
         service_dir="${DEPLOYABLE_SERVICES[$service]:-}"
