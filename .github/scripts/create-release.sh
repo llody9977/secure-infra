@@ -37,6 +37,36 @@ RELEASE_TAG="${IMAGE_NAME}-${TAG}"
 GHCR_REF="ghcr.io/${GITHUB_REPOSITORY}/${IMAGE_NAME}"
 RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 
+# What this image actually IS -- distinct from what happened to it
+# (scan/sign/attest, below). Matters most for DefectDojo: it publishes 4
+# separate images under names that don't make the distinction obvious on
+# their own (django vs nginx are its own built application; postgres/
+# valkey are unmodified sidecars) -- someone landing on one release
+# without this would have to go dig up which is which.
+image_description() {
+    case "$1" in
+        vault)
+            echo "HashiCorp Vault -- the secrets/PKI backbone for this stack. Issues TLS certs to every other service, stores every credential, and backs machine-to-machine auth via AppRole. Pulled directly from HashiCorp's own upstream image, unmodified." ;;
+        defectdojo-django)
+            echo "DefectDojo's Django + Celery application image -- the web app, API, and background workers for this stack's vulnerability-management SSOT. Built from source against DefectDojo's own upstream Dockerfile (Alpine variant), not a stock image." ;;
+        defectdojo-nginx)
+            echo "DefectDojo's nginx image -- serves static assets and reverse-proxies to the uwsgi app server. Built from source alongside defectdojo-django, from the same DefectDojo release tag." ;;
+        defectdojo-postgres)
+            echo "PostgreSQL -- DefectDojo's database. Pulled directly from the official postgres image, unmodified; scanned and re-published here so every image this stack runs (including unmodified sidecars) goes through the same promotion gate." ;;
+        defectdojo-valkey)
+            echo "Valkey (Redis-compatible) -- DefectDojo's cache/message-broker. Pulled directly from the official valkey image, unmodified; scanned and re-published here so every image this stack runs goes through the same promotion gate." ;;
+        authentik-server)
+            echo "Authentik -- the SSO identity provider for this stack, serving OIDC logins for Vault and DefectDojo. Pulled directly from goauthentik's own upstream image, unmodified." ;;
+        authentik-postgres)
+            echo "PostgreSQL -- Authentik's database. Pulled directly from the official postgres image, unmodified; scanned and re-published here so every image this stack runs goes through the same promotion gate." ;;
+        authentik-redis)
+            echo "Valkey (Redis-compatible) -- Authentik's cache/message-broker. Pulled directly from the official valkey image, unmodified; scanned and re-published here so every image this stack runs goes through the same promotion gate." ;;
+        *)
+            echo "" ;;
+    esac
+}
+IMAGE_DESCRIPTION="$(image_description "$IMAGE_NAME")"
+
 if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
     echo "release ${RELEASE_TAG} already exists -- content is pinned to an immutable digest, nothing to update"
     exit 0
@@ -53,6 +83,8 @@ fi
 NOTES_FILE="$(mktemp)"
 cat > "$NOTES_FILE" <<NOTES
 ## ${IMAGE_NAME} ${TAG} -- Promoted
+
+${IMAGE_DESCRIPTION}
 
 Scanned with Trivy, evaluated against this repo's KEV/EPSS/ransomware
 policy (see \`scripts/services/registry/30-evaluate-promotion.py\`),
