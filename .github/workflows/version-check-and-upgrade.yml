@@ -1,10 +1,10 @@
 name: version-check-and-upgrade
 
-# secure-infra's own CI/CD for the 4 services this repo currently
-# routes through Harbor's quarantine->trusted pipeline (vault, harbor,
-# defectdojo, idp) -- lives here, not in secure-pipeline, since this is
-# about secure-infra's own pinned dependencies, not application image
-# builds. Two genuinely separate jobs, not one automatic pipeline:
+# secure-infra's own CI/CD for the 3 services this repo deploys on the
+# NUC (vault, defectdojo, idp) -- lives here, not in secure-pipeline,
+# since this is about secure-infra's own pinned dependencies, not
+# application image builds. Two genuinely separate jobs, not one
+# automatic pipeline:
 #
 #   - check: a scheduled, read-only poll of each project's real upstream
 #     releases, reported in the run's own summary. Never changes
@@ -37,7 +37,6 @@ on:
         type: choice
         options:
           - vault
-          - harbor
           - defectdojo
           - idp
       target_version:
@@ -65,10 +64,6 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "| Service | Pinned | Latest upstream |" >> "$GITHUB_STEP_SUMMARY"
           echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
-
-          HARBOR_PINNED="$(grep -oP 'HARBOR_VERSION="\K[^"]+' scripts/services/registry/10-install.sh)"
-          HARBOR_LATEST="$(gh api repos/goharbor/harbor/releases --jq '[.[] | select(.prerelease == false and (.tag_name | contains("-rc") | not))][0].tag_name')"
-          echo "| Harbor | ${HARBOR_PINNED} | ${HARBOR_LATEST} |" >> "$GITHUB_STEP_SUMMARY"
 
           DEFECTDOJO_PINNED="$(grep -oP 'DEFECTDOJO_VERSION="\K[^"]+' config/defectdojo.env)"
           DEFECTDOJO_LATEST="$(gh api repos/DefectDojo/django-DefectDojo/releases --jq '[.[] | select(.tag_name != "nightly-dev" and (.tag_name | test("^[0-9]")))][0].tag_name')"
@@ -109,19 +104,6 @@ jobs:
               CURRENT="$(grep -oP 'VAULT_VERSION="\K[^"]+' config/vault.env)"
               if [ "$CURRENT" != "$TARGET" ]; then
                 sed -i "s|VAULT_VERSION=\"${CURRENT}\"|VAULT_VERSION=\"${TARGET}\"|" config/vault.env
-                CHANGED=true
-              fi
-              ;;
-            harbor)
-              CURRENT="$(grep -oP 'HARBOR_VERSION="\K[^"]+' scripts/services/registry/10-install.sh)"
-              if [ "$CURRENT" != "$TARGET" ]; then
-                sed -i "s|HARBOR_VERSION=\"${CURRENT}\"|HARBOR_VERSION=\"${TARGET}\"|" scripts/services/registry/10-install.sh
-                # config/vendor_images.env's own harbor:* entries pin the
-                # same version in each upstream-ref -- kept in sync here
-                # too, matching that file's own documented convention
-                # ("keep tags in sync by hand when either version
-                # changes... there's already exactly one place to look").
-                sed -i "s|goharbor/\([a-z-]*\):${CURRENT}|goharbor/\1:${TARGET}|g" config/vendor_images.env
                 CHANGED=true
               fi
               ;;

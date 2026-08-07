@@ -122,10 +122,9 @@ incus network acl rule add "$mgmt_acl" ingress \
     description="n8n API/UI from all zones"
 
 # Explicit allow: Authentik's API/UI (tcp/9443), reachable by every zone,
-# into mgmt only — same shared-core-service pattern. Harbor/DefectDojo/
-# Vault all need to reach this for OIDC discovery/token exchange once
-# wired up (scripts/services/idp/), the same way every zone already
-# needs dns01.
+# into mgmt only — same shared-core-service pattern. DefectDojo/Vault
+# both need to reach this for OIDC discovery/token exchange
+# (scripts/services/idp/), the same way every zone already needs dns01.
 incus network acl rule remove "$mgmt_acl" ingress protocol=tcp destination_port=9443 --force 2>/dev/null || true
 incus network acl rule add "$mgmt_acl" ingress \
     action=allow protocol=tcp destination_port=9443 source="$all_cidrs" \

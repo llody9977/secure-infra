@@ -1,22 +1,11 @@
 #!/usr/bin/env bash
 # Scans every Docker image actually running inside Docker-hosting containers
-# (Harbor's own stack in `registry`, DefectDojo's own stack in `defectdojo`,
-# whatever `runner` has pulled for CI jobs) directly via `trivy image`,
-# instead of relying on trivy fs's view into Docker's own internal
-# containerd/overlay2 storage — see "Note on false-positive/risk-acceptance
-# persistence and scan-noise sources" in docs/DEPLOYMENT.md for why that
-# approach duplicates findings across stale layers and can't be blanket-
-# excluded without losing real coverage.
-#
-# Harbor's own registry-integrated Trivy scanner is already configured and
-# set as default (confirmed via /api/v2.0/scanners) — but it only applies
-# to images actually pushed to Harbor's registry, which is empty right now
-# (nothing has gone through the build->scan->push pipeline yet). `trivy
-# image` against the local Docker daemon is the right mechanism for images
-# that live only locally (Harbor's own vendor images, DefectDojo's
-# self-built ones) — Harbor's native scanning becomes the relevant
-# mechanism once real application images start flowing through the
-# registry, and doesn't need anything from this script to work.
+# (DefectDojo's own stack in `defectdojo`, whatever `runner` has pulled for
+# CI jobs) directly via `trivy image`, instead of relying on trivy fs's view
+# into Docker's own internal containerd/overlay2 storage — see "Note on
+# false-positive/risk-acceptance persistence and scan-noise sources" in
+# docs/DEPLOYMENT.md for why that approach duplicates findings across stale
+# layers and can't be blanket-excluded without losing real coverage.
 #
 # Each image gets its own DefectDojo Test (test_title), not a shared one —
 # reimport-scan without a distinct test_title per image would otherwise

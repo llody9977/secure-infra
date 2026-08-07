@@ -3,7 +3,7 @@
 # (config/scanning.env), so 20-scan-and-import.sh can run a self-contained
 # `trivy fs /` filesystem scan from inside each one. Pinned release +
 # published checksum, verified after download — same reasoning as every
-# other pinned binary in this repo (Harbor, actions/runner).
+# other pinned binary in this repo (actions/runner, etc.).
 set -euo pipefail
 exec </dev/null
 cd "$(dirname "${BASH_SOURCE[0]}")"

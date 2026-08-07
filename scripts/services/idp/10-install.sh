@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Stands up Authentik in mgmt: the identity provider for SSO across
-# Harbor, DefectDojo, and Vault (n8n's forward-auth is separate — it needs
+# DefectDojo and Vault (n8n's forward-auth is separate — it needs
 # ingress to stop treating n8n as pure L4 passthrough, tracked as its own
-# follow-up). Deployed via Authentik's own documented docker-compose
-# method (server/worker/postgresql/redis), pinned to a specific release
-# tag — same reasoning as every other pinned version in this repo.
+# follow-up; Harbor was a third relying party until its decommission).
+# Deployed via Authentik's own documented docker-compose method
+# (server/worker/postgresql/redis), pinned to a specific release tag —
+# same reasoning as every other pinned version in this repo.
 #
 # TLS starts on Authentik's own auto-generated self-signed cert, same as
-# every other service in this repo did on first boot (Harbor, Vault, n8n
-# all started self-signed and got a Vault-PKI-issued cert as a distinct,
+# every other service in this repo did on first boot (Vault and n8n both
+# started self-signed and got a Vault-PKI-issued cert as a distinct,
 # separately-verified follow-up) — the exact mechanism for binding a
 # custom cert to Authentik's own web listener needs confirming against
 # the live instance's actual certificate-management API/UI rather than
@@ -202,12 +203,11 @@ incus file push "$COMPOSE_FILE" "$IDP_CONTAINER/opt/idp/docker-compose.yml"
 rm -f "$COMPOSE_FILE"
 
 # Bootstrap defaults — straight from upstream, same exception every other
-# service's first deploy already has (config/vendor_images.env's header
-# comment): a fresh install can't pull from Harbor's `trusted` project
-# before anything has ever been promoted there. The backfill+repoint
-# section after idp is up (below) is what switches these to `trusted`
-# once that's actually happened, matching Vault's and Harbor's own
-# established pattern rather than trying to be correct in one shot here.
+# service's first deploy has: a fresh install can't pull from GHCR before
+# the GHCR pipeline has ever published these images. The repoint section
+# after idp is up (below) is what switches these to `ghcr.io/...` once
+# that's actually happened, matching Vault's own established pattern
+# rather than trying to be correct in one shot here.
 ENV_FILE="$(mktemp)"
 cat > "$ENV_FILE" <<EOF
 AUTHENTIK_IMAGE=${AUTHENTIK_IMAGE}
@@ -574,22 +574,19 @@ else
     done
 fi
 
-log "provisioning harbor/defectdojo/vault OIDC applications in authentik (idempotent, safe to re-run)"
+log "provisioning defectdojo/vault OIDC applications in authentik (idempotent, safe to re-run)"
 ./20-provision-oidc.sh
 
-# vault and harbor both deploy BEFORE idp in this repo's own bootstrap
-# order (vault -> harbor -> backfill -> idp -> defectdojo), so on a clean
-# destroy+recreate their own SSO wiring steps run before any OIDC
-# credential exists in vault and correctly, gracefully skip themselves
-# (see "no vault-oidc/harbor-oidc credential in vault yet" in each
-# script). Re-running them here, now that 20-provision-oidc.sh has just
-# written those credentials, closes that loop without needing a human to
-# separately notice and re-trigger either deploy by hand -- both scripts
-# are already fully idempotent (every other step finds its own prior work
-# done and skips it), so this only ever performs the SSO wiring that was
-# previously skipped, never repeats real work.
-log "re-running vault's and harbor's own install scripts so they can pick up the oidc credentials just provisioned and complete their sso wiring"
+# vault deploys BEFORE idp in this repo's own bootstrap order, so on a
+# clean destroy+recreate its own SSO wiring step runs before any OIDC
+# credential exists in vault and correctly, gracefully skips itself (see
+# "no vault-oidc credential in vault yet"). Re-running it here, now that
+# 20-provision-oidc.sh has just written that credential, closes that loop
+# without needing a human to separately notice and re-trigger the deploy
+# by hand -- the script is already fully idempotent (every other step
+# finds its own prior work done and skips it), so this only ever performs
+# the SSO wiring that was previously skipped, never repeats real work.
+log "re-running vault's own install script so it can pick up the oidc credential just provisioned and complete its sso wiring"
 (cd ../vault && ./10-install.sh)
-(cd ../registry && ./10-install.sh)
 
 log "done. UI: https://${IDP_FQDN}:9443 (akadmin / bootstrap password+token in Vault at secret/data/idp/admin-creds, and in /root/idp-bootstrap-{password,token} inside '$IDP_CONTAINER', 600, root-only, never committed)"

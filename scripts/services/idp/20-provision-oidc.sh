@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Provisions one OAuth2/OIDC provider + Application in Authentik per
-# integrated service (Harbor, DefectDojo, Vault), via direct API calls —
-# not blueprints, which apply asynchronously (file-watch + 60min cycle)
-# and would be harder to sequence deterministically inside a bash install
+# integrated service (DefectDojo, Vault), via direct API calls -- not
+# blueprints, which apply asynchronously (file-watch + 60min cycle) and
+# would be harder to sequence deterministically inside a bash install
 # script than a synchronous call, matching how every other integration in
-# this repo (Harbor, Vault, DefectDojo) already talks to its own APIs
-# directly. Idempotent: re-running finds an existing provider/application
+# this repo (Vault, DefectDojo) already talks to its own APIs directly.
+# Idempotent: re-running finds an existing provider/application
 # by name and reuses its client_id/secret rather than creating a
 # duplicate or rotating the secret out from under an already-configured
 # app.
@@ -85,11 +85,12 @@ print(json.dumps({
     # confirmed live that a provider created without this explicit list
     # defaults to grant_types: [] (allows NOTHING), which never surfaces
     # as an error until an actual login is attempted — every API-level
-    # check this repo already runs (discovery fetch, Harbor's own
-    # /system/oidc/ping) passes regardless, since neither one actually
-    # exercises the authorization_code grant. Authentik logged an
-    # invalid-grant-type / malformed-request rejection the first time a
-    # real login was attempted against all three providers.
+    # discovery/health check this repo runs passes regardless, since none
+    # of them actually exercise the authorization_code grant. Authentik
+    # logged an invalid-grant-type / malformed-request rejection the
+    # first time a real login was attempted (found live, against all
+    # providers configured at the time, including Harbor's before it was
+    # decommissioned).
     'grant_types': ['authorization_code', 'refresh_token'],
 }))
 ")"
@@ -128,9 +129,6 @@ urllib.request.urlopen(req, context=ctx, timeout=30)
 "
 }
 
-# Harbor's documented OIDC callback path.
-provision_one harbor "[{\"matching_mode\": \"strict\", \"url\": \"https://registry.${DOMAIN}/c/oidc/callback\"}]"
-
 # DefectDojo's python-social-auth backend is registered as "oidc"
 # (DD_SOCIAL_AUTH_OIDC_* env vars), giving it the standard
 # python-social-auth callback path /complete/<backend-name>/.
@@ -148,4 +146,4 @@ provision_one vault "[
     {\"matching_mode\": \"strict\", \"url\": \"http://localhost:8250/oidc/callback\"}
 ]"
 
-log "done. OIDC providers for harbor, defectdojo, vault are in Authentik; client credentials are in Vault at secret/data/idp/<service>-oidc"
+log "done. OIDC providers for defectdojo, vault are in Authentik; client credentials are in Vault at secret/data/idp/<service>-oidc"
