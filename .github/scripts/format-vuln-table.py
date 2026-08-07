@@ -3,17 +3,31 @@
 for embedding directly in a GitHub Release body (see create-release.sh).
 
 Three parts:
-  1. A per-severity count table -- always fits, regardless of scale.
+  1. A summary -- packages affected, then a per-severity count table.
+     Always fits, regardless of scale.
   2. A "Known Exploited / High EPSS" highlights table -- CISA KEV-listed
      findings and anything above this repo's own EPSS thresholds
      (config/scanning.env), i.e. exactly the signal
-     30-evaluate-promotion.py's own policy actually gates on. Usually
-     short enough to show without collapsing.
-  3. The full finding list (every severity, every finding) inside a
-     collapsible <details> block -- some of these images have hundreds
-     of findings (confirmed live: defectdojo-django has 855), so this
-     stays out of the way by default but is still one click away,
-     rather than only living in the attached trivy-report.json asset.
+     30-evaluate-promotion.py's own policy actually gates on.
+  3. The full finding list inside a collapsible <details> block -- some
+     of these images have hundreds of findings (confirmed live:
+     defectdojo-django has 859), so this stays out of the way by
+     default but is still one click away, rather than only living in
+     the attached trivy-report.json asset.
+
+Both (2) and (3) share the same rendering: findings are split into a
+"Fixed" group and a "No Fix Available" group (Debian testing/unstable
+base images routinely have hundreds of findings with no fix yet --
+that distinction matters more than the raw count), then grouped by
+package within each -- a package built from one source with several
+binary packages (e.g. perl / perl-base / perl-modules / libperl5.40)
+routinely shares the same handful of CVEs, and listing that as one CVE
+row per binary package makes the list look several times larger than
+the actual number of distinct issues. Packages (and CVEs within a
+package) are ordered by exploitation signal: ransomware-flagged KEV,
+then any KEV, then EPSS descending -- the same signal the promotion
+policy itself gates on. Fixed is listed before No Fix Available since
+it's the immediately actionable set.
 
 EPSS score and KEV/ransomware status are optional -- if the epss-csv/
 kev-json arguments aren't given, those columns just read "-" rather
@@ -55,15 +69,57 @@ def fmt_epss(score):
     return f"{score:.3f}" if score is not None else "-"
 
 
-def row(v):
-    cve = v.get("VulnerabilityID", "")
-    sev = v.get("Severity", "")
-    pkg = v.get("PkgName", "")
-    installed = v.get("InstalledVersion", "")
-    fixed = v.get("FixedVersion") or "-"
-    epss = fmt_epss(v.get("_epss_score"))
-    kev = "Yes (ransomware)" if v.get("_ransomware") else ("Yes" if v.get("_kev") else "-")
-    return f"| {cve} | {sev} | {pkg} | {installed} | {fixed} | {epss} | {kev} |"
+def fix_label(v):
+    fixed = v.get("FixedVersion")
+    return f"Available in {fixed}" if fixed else "No fix available"
+
+
+def exploit_sort_key(v):
+    return (
+        0 if v.get("_ransomware") else 1 if v.get("_kev") else 2,
+        -(v.get("_epss_score") or 0),
+        SEVERITY_ORDER.index((v.get("Severity") or "UNKNOWN").upper()),
+        v.get("VulnerabilityID", ""),
+    )
+
+
+def render_grouped(vulns):
+    """Splits into Fixed / No Fix Available, grouped by package within
+    each, ordered by exploitation signal. Returns a list of markdown
+    lines."""
+    lines = []
+    fixed_vulns = [v for v in vulns if v.get("FixedVersion")]
+    nofix_vulns = [v for v in vulns if not v.get("FixedVersion")]
+
+    for label, subset in (("Fixed", fixed_vulns), ("No Fix Available", nofix_vulns)):
+        by_pkg = {}
+        for v in subset:
+            by_pkg.setdefault(v.get("PkgName", ""), []).append(v)
+        pkg_order = sorted(by_pkg, key=lambda p: min(exploit_sort_key(v) for v in by_pkg[p]))
+
+        lines.append(f"#### {label} ({len(subset)} finding{'s' if len(subset) != 1 else ''} "
+                     f"across {len(by_pkg)} package{'s' if len(by_pkg) != 1 else ''})")
+        lines.append("")
+        if not subset:
+            lines.append("None.")
+            lines.append("")
+            continue
+        for pkg in pkg_order:
+            pkg_vulns = sorted(by_pkg[pkg], key=exploit_sort_key)
+            installed = pkg_vulns[0].get("InstalledVersion") or "-"
+            lines.append(f"**{pkg}** (installed `{installed}`)")
+            lines.append("")
+            lines.append("| CVE | Severity | Fix | EPSS | KEV |")
+            lines.append("|---|---|---|---|---|")
+            for v in pkg_vulns:
+                cve = v.get("VulnerabilityID", "")
+                sev = v.get("Severity", "")
+                fix = fix_label(v)
+                epss = fmt_epss(v.get("_epss_score"))
+                kev = "Yes (ransomware)" if v.get("_ransomware") else ("Yes" if v.get("_kev") else "-")
+                lines.append(f"| {cve} | {sev} | {fix} | {epss} | {kev} |")
+            lines.append("")
+    return lines
 
 
 def main():
@@ -78,29 +134,28 @@ def main():
     vulns = load_vulnerabilities(trivy_path)
     enrich(vulns, epss, kev)
 
-    by_severity = {}
-    for v in vulns:
-        sev = (v.get("Severity") or "UNKNOWN").upper()
-        by_severity[sev] = by_severity.get(sev, 0) + 1
-
     print("### Vulnerability Summary")
     print()
     if not vulns:
         print("No vulnerabilities found.")
         return
+
+    n_packages = len({v.get("PkgName", "") for v in vulns})
+    print(f"**{n_packages} package{'s' if n_packages != 1 else ''} affected, "
+          f"{len(vulns)} finding{'s' if len(vulns) != 1 else ''} total**")
+    print()
+
+    by_severity = {}
+    for v in vulns:
+        sev = (v.get("Severity") or "UNKNOWN").upper()
+        by_severity[sev] = by_severity.get(sev, 0) + 1
     print("| Severity | Count |")
     print("|---|---|")
     for sev in SEVERITY_ORDER:
         if sev in by_severity:
             print(f"| {sev} | {by_severity[sev]} |")
-    print()
-    print(f"**Total: {len(vulns)}**")
 
     highlights = [v for v in vulns if v.get("_kev") or (v.get("_epss_score") or 0) >= epss_low]
-    highlights.sort(key=lambda v: (
-        0 if v.get("_ransomware") else 1 if v.get("_kev") else 2,
-        -(v.get("_epss_score") or 0),
-    ))
 
     print()
     print(f"### Known Exploited (KEV) / High EPSS (>= {epss_low}) Findings")
@@ -108,25 +163,14 @@ def main():
     if not highlights:
         print("None -- no active KEV listing and no finding at or above this repo's EPSS threshold.")
     else:
-        print("| CVE | Severity | Package | Installed | Fixed | EPSS | KEV |")
-        print("|---|---|---|---|---|---|---|")
-        for v in highlights:
-            print(row(v))
+        print("\n".join(render_grouped(highlights)))
 
-    all_sorted = sorted(vulns, key=lambda v: (
-        SEVERITY_ORDER.index((v.get("Severity") or "UNKNOWN").upper()),
-        -(v.get("_epss_score") or 0),
-        v.get("VulnerabilityID", ""),
-    ))
-
+    n_all_packages = len({v.get("PkgName", "") for v in vulns})
     print()
-    print(f"<details><summary>Full vulnerability list ({len(all_sorted)} findings)</summary>")
+    print(f"<details><summary>Full vulnerability list, grouped by package "
+          f"({len(vulns)} findings across {n_all_packages} packages)</summary>")
     print()
-    print("| CVE | Severity | Package | Installed | Fixed | EPSS | KEV |")
-    print("|---|---|---|---|---|---|---|")
-    for v in all_sorted:
-        print(row(v))
-    print()
+    print("\n".join(render_grouped(vulns)))
     print("</details>")
 
 
