@@ -127,6 +127,8 @@ jobs:
               continue
             fi
 
+            .github/scripts/verify-no-scan-tools-baked-in.sh "$LOCAL_REF"
+
             docker tag "$LOCAL_REF" "$GHCR_REF"
             docker push "$GHCR_REF"
             DIGEST="$(skopeo inspect --format '{{.Digest}}' --creds "${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}" "docker://${GHCR_REF}")"

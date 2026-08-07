@@ -21,6 +21,14 @@ name: _scan-sign-publish
 # exists (DefectDojo being unreachable must never block a promotion
 # decision, the same lesson already learned once with the local LLM).
 #
+# No verify-no-scan-tools-baked-in.sh check here, unlike
+# defectdojo-images-ghcr.yml: every image this workflow handles arrives
+# via `skopeo copy` (pure registry-to-registry byte copy, see
+# import-vendor-image.sh) -- no local `docker build` ever touches it, so
+# there's no build step that could introduce trivy/cosign/syft/skopeo
+# into the image in the first place. That check only matters for images
+# built locally from source.
+#
 # Three mutually exclusive states, checked up front (id: check):
 #   - not_published:         genuinely new -- full pull/scan/evaluate/
 #     push/sign/release flow runs.
